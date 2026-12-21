@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ClipForge
+Comment=Save gaming moments
+Exec=clipforge open
+Icon=clipforge
+Terminal=false
+Categories=AudioVideo;Recorder;
+StartupNotify=true

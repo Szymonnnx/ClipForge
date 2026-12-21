@@ -1,0 +1,25 @@
+# Build in the unpacked ClipForge release folder. No network or root required.
+pkgname=clipforge
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Local gaming clips and hardware instant replay for Linux'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc>=2.43' 'gcc-libs' 'gpu-screen-recorder>=6.2.3' 'ffmpeg' 'sqlite' 'mpv'
+         'libxkbcommon' 'libx11' 'wayland' 'xdg-utils' 'libpulse' 'libnotify' 'glib2')
+optdepends=('zenity: GTK file picker' 'kdialog: Qt file picker'
+            'qt6-tools: active monitor lookup on KDE Wayland'
+            'python-dbus: portal shortcuts and tray' 'python-gobject: desktop event loop'
+            'xdg-desktop-portal: screen selection and shortcut requests'
+            'pipewire-audio: recording audio and sounds' 'curl: optional Discord sign-in'
+            'openssl: optional Discord sign-in')
+options=('!strip' '!debug')
+source=('clipforge' 'io.clipforge.ClipForge.desktop' 'clipforge-icon.png' 'LICENSE')
+# The release builder substitutes the hashes of these four local files.
+sha256sums=(@HASHES@)
+package() {
+    install -Dm755 clipforge "$pkgdir/usr/bin/clipforge"
+    install -Dm644 io.clipforge.ClipForge.desktop "$pkgdir/usr/share/applications/io.clipforge.ClipForge.desktop"
+    install -Dm644 clipforge-icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/clipforge.png"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/clipforge/LICENSE"
+}
