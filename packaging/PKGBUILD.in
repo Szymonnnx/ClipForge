@@ -1,6 +1,6 @@
 # Build in the unpacked ClipForge release folder. No network or root required.
 pkgname=clipforge
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Local gaming clips and hardware instant replay for Linux'
 arch=('x86_64')

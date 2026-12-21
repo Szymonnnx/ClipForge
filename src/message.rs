@@ -13,6 +13,7 @@ pub enum Page {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    SetupDevices(Result<recorder::Capabilities, String>),
     Navigate(Page),
     Pulse,
     Compact,

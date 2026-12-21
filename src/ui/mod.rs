@@ -7,6 +7,7 @@ mod overlay;
 mod profile;
 mod recording;
 mod settings;
+mod setup;
 mod sidebar;
 mod timeline;
 
@@ -38,6 +39,9 @@ impl std::fmt::Display for GameFilter {
 pub const PAGE_SCROLL: &str = "page-content";
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    if app.setup {
+        return setup::view(app);
+    }
     let body = if app.presentation.compact {
         overlay::compact(app)
     } else {

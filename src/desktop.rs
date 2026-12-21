@@ -21,14 +21,32 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
-    let data = paths.data.parent().ok_or("Missing XDG data folder")?;
-    let config = paths
-        .config
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("Missing XDG config folder")?;
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+const FLATPAK: &str = "flatpak run io.clipforge.ClipForge";
+
+fn executable() -> std::io::Result<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("CLIPFORGE_APPIMAGE").map(std::path::PathBuf::from)
+        && path.is_absolute()
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    std::env::current_exe()
+}
+
+pub fn shortcut_command() -> std::io::Result<String> {
+    if std::env::var_os("CLIPFORGE_FLATPAK").is_some() {
+        return Ok(FLATPAK.into());
+    }
+    let path = executable()?;
+    let path = path.to_string_lossy().replace('\'', "'\"'\"'");
+    Ok(format!("'{path}'"))
+}
+
+pub fn desktop_command() -> Result<String, String> {
+    if std::env::var_os("CLIPFORGE_FLATPAK").is_some() {
+        return Ok(FLATPAK.into());
+    }
+    let executable = executable().map_err(|e| e.to_string())?;
     let exec = executable
         .to_string_lossy()
         .replace('\\', r"\\")
@@ -36,8 +54,22 @@ pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
         .replace('%', "%%")
         .replace('$', r"\$")
         .replace('`', r"\`");
+    if exec.contains(['\n', '\r']) {
+        return Err("Invalid executable path".into());
+    }
+    Ok(format!(r#""{exec}""#))
+}
+
+pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
+    let data = paths.data.parent().ok_or("Missing XDG data folder")?;
+    let config = paths
+        .config
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Missing XDG config folder")?;
+    let exec = desktop_command()?;
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=ClipForge\nComment=Save gaming moments\nExec=\"{exec}\" open\nIcon=clipforge\nTerminal=false\nCategories=AudioVideo;Recorder;\nStartupNotify=true\n"
+        "[Desktop Entry]\nType=Application\nName=ClipForge\nComment=Save gaming moments\nExec={exec} open\nIcon=clipforge\nTerminal=false\nCategories=AudioVideo;Recorder;\nStartupNotify=true\n"
     );
     write_if_changed(
         &data.join("applications/io.clipforge.ClipForge.desktop"),
@@ -55,7 +87,7 @@ pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
             "open"
         };
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=ClipForge\nExec=\"{exec}\" {mode}\nIcon=clipforge\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=ClipForge\nExec={exec} {mode}\nIcon=clipforge\nTerminal=false\n"
         );
         write_if_changed(&autostart, entry.as_bytes())?;
     } else if autostart.exists() {

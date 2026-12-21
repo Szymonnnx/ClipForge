@@ -1,0 +1,73 @@
+name: Linux release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree squashfs-tools sqlite3 ffmpeg libmpv2
+          rustup default stable
+          rustup component add clippy rustfmt
+      - name: Test and build
+        run: |
+          cargo fmt --check
+          cargo check --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          ./packaging/release.sh
+          version=$(target/release/clipforge --version | cut -d' ' -f2)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Verify the official AppImage runtime and package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest=$(gh api repos/AppImage/type2-runtime/releases/tags/continuous --jq '.assets[] | select(.name=="runtime-x86_64") | .digest')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh release download continuous --repo AppImage/type2-runtime --pattern runtime-x86_64
+          echo "${digest#sha256:}  runtime-x86_64" | sha256sum -c -
+          ./packaging/portable.sh appimage runtime-x86_64
+      - name: Build Arch package from the same binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/arch"
+          tar -xzf "dist/ClipForge-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/arch" --strip-components=2 "ClipForge-$VERSION-linux-x86_64/arch"
+          docker run --rm -v "$RUNNER_TEMP/arch:/pkg" -w /pkg archlinux:base-devel bash -ec '
+            chown -R nobody /pkg
+            runuser -u nobody -- makepkg --nodeps --clean --noconfirm'
+          cp "$RUNNER_TEMP"/arch/*.pkg.tar.zst dist/
+          cd dist
+          sha256sum ./ClipForge-* ./clipforge-*.pkg.tar.zst > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/*
+            packaging/RELEASE.md
+  publish:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+      - name: Publish new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "ClipForge $GITHUB_REF_NAME for Linux" --notes-file packaging/RELEASE.md dist/*

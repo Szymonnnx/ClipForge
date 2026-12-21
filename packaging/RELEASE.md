@@ -1,19 +1,11 @@
-## ClipForge for Linux
+## ClipForge 0.2.1 for Linux x86-64
 
-Save the last 60 seconds of gameplay with **F8**, or start and stop a longer recording with **Ctrl+F8**. Long recording includes microphone and system audio. Instant Replay starts automatically for detected games and can be disabled in Settings.
+The new welcome screen lets you choose login startup, background mode, display, clip duration and audio before automatic replay begins. Existing profiles can reopen it with `--setup` after quitting.
 
-### Linux x86-64
+**For most users**, download the AppImage, move it to a permanent folder and mark it executable in file properties. Double-click to launch. The plain Linux executable also runs directly. These builds target glibc 2.39 or newer. Recording needs native GPU Screen Recorder, supported graphics drivers and capture permissions. Playback and library features need libmpv, FFmpeg and SQLite.
 
-Download **ClipForge-0.2.0-linux-x86_64.tar.gz** from Assets, extract it, and run `./install.sh` from the extracted directory without sudo. The binary requires glibc 2.43 or newer. The installer can build from source on older systems with a current Rust toolchain.
+**Arch Linux** users can install the package with `sudo pacman -U ./clipforge-0.2.1-1-x86_64.pkg.tar.zst`.
 
-### Arch Linux
+**Experimental Flatpak launcher** requires GNOME runtime 51, full host access via org.freedesktop.Flatpak and the native dependencies. The bundled program runs outside the sandbox with your account permissions to detect games and use host recording tools. Install only if you accept this access.
 
-Download **clipforge-0.2.0-1-x86_64.pkg.tar.zst** from Assets and run:
-
-```sh
-sudo pacman -U ./clipforge-0.2.0-1-x86_64.pkg.tar.zst
-```
-
-Choose one installation method. Recording requires GPU Screen Recorder with replay IPC, a compatible hardware encoder and capture permissions. The library uses FFmpeg, SQLite and libmpv. Desktop integration varies by compositor. See the included README for requirements and settings.
-
-To verify a package, download **SHA256SUMS** to the same folder and run `sha256sum --check --ignore-missing SHA256SUMS`.
+F8 saves an instant replay. Ctrl+F8 toggles full recording with microphone and system audio. See README for setup and dependencies. Verify your download with SHA256SUMS.

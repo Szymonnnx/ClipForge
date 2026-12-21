@@ -9,7 +9,7 @@ use crate::{
 use iced::widget::{Space, button, column, row, toggler};
 use iced::{Alignment, Element, Fill};
 
-pub fn view(app: &App) -> Element<'_, Message> {
+pub(super) fn display_choice(app: &App) -> Element<'_, Message> {
     let settings = &app.draft.recording;
 
     let mut sources = vec![
@@ -25,6 +25,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .cloned()
         .unwrap_or_else(|| Source::named(settings.source.clone()));
 
+    choice("Display to record", sources, selected, |source| {
+        Message::CaptureSource(source.name)
+    })
+    .into()
+}
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let settings = &app.draft.recording;
     let mut monitor = column![
         row![
             section(include_bytes!("../../assets/icons/gpu.svg"), "Display"),
@@ -35,9 +43,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press_maybe(app.can_probe().then_some(Message::ProbeRecorder)),
         ]
         .align_y(Alignment::Center),
-        choice("Display to record", sources, selected, |source| {
-            Message::CaptureSource(source.name)
-        }),
+        display_choice(app),
     ]
     .spacing(10);
 

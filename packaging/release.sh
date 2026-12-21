@@ -12,7 +12,7 @@ trap 'rm -rf -- "$stage"' EXIT
 dir="$stage/$name"
 mkdir -p "$dir/packaging"
 cp -R Cargo.toml Cargo.lock src assets LICENSE README.md ROADMAP.md install.sh "$dir"
-cp packaging/*.desktop packaging/PKGBUILD.in packaging/release.sh "$dir/packaging/"
+cp packaging/*.desktop packaging/PKGBUILD.in packaging/release.sh packaging/portable.sh "$dir/packaging/"
 cp target/release/clipforge "$dir/"
 if [ "$(uname -m)" = x86_64 ]; then
     mkdir "$dir/arch"
@@ -27,4 +27,13 @@ if command -v makepkg >/dev/null && [ -f "$dir/arch/PKGBUILD" ]; then
     export PKGDEST="$PWD/dist"
     (cd "$dir/arch" && makepkg --force --clean --noconfirm)
 fi
-(cd dist && sha256sum ./*.tar.gz ./*.pkg.tar.zst 2>/dev/null > SHA256SUMS || sha256sum ./*.tar.gz > SHA256SUMS)
+install -m755 target/release/clipforge "dist/$name"
+set -- "./$name" "./$name.tar.gz"
+if command -v makepkg >/dev/null && [ -f "$dir/arch/PKGBUILD" ]; then
+    set -- "$@" "./clipforge-$version-1-x86_64.pkg.tar.zst"
+fi
+if command -v flatpak >/dev/null && command -v ostree >/dev/null && [ "$(uname -m)" = x86_64 ]; then
+    ./packaging/portable.sh flatpak
+    set -- "$@" "./ClipForge-$version-x86_64.flatpak"
+fi
+(cd dist && sha256sum "$@" > SHA256SUMS)

@@ -12,6 +12,7 @@ use std::sync::{
 };
 
 pub struct App {
+    pub setup: bool,
     pub usage: Option<Result<u64, String>>,
     pub presentation: crate::presentation::Presentation,
     window: Option<iced::window::Id>,
@@ -80,7 +81,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(paths: Paths, background_start: bool) -> (Self, Task<Message>) {
+    pub fn new(paths: Paths, background_start: bool, force_setup: bool) -> (Self, Task<Message>) {
         let (saved, feedback) = match Config::load(&paths.config) {
             Ok(config) => (config, None),
             Err(error) => {
@@ -95,9 +96,28 @@ impl App {
             }
         };
         let mut app = Self::initial(paths.clone(), saved, feedback);
-        let applied = app.applied.clone();
+        app.setup |= force_setup;
+        let services = if app.setup {
+            Task::perform(async { crate::recorder::doctor() }, Message::SetupDevices)
+        } else {
+            app.start_services()
+        };
+        let window = if !app.setup
+            && background_start
+            && (app.applied.preferences.background || app.applied.preferences.minimize_to_tray)
+        {
+            Task::none()
+        } else {
+            app.open_window()
+        };
+        (app, Task::batch([services, window]))
+    }
+
+    fn start_services(&mut self) -> Task<Message> {
+        let paths = self.paths.clone();
+        let applied = self.applied.clone();
         if let Err(error) = desktop::install(&paths, &applied.preferences) {
-            tracing::warn!(%error, "Desktop integration unavailable");
+            self.feedback = Some((format!("Desktop integration unavailable: {error}"), true));
         }
         let (game_monitor, game_task) = match games::Monitor::start(paths.clone()) {
             Ok((monitor, events)) => (Some(monitor), Task::run(events, Message::GameSnapshot)),
@@ -119,19 +139,12 @@ impl App {
                 ),
                 Err(error) => (None, Detection::Unavailable(error), Task::none()),
             };
-        app.controller = controller;
-        app.detection = detection;
-        app.game_monitor = game_monitor;
-        let global = app.start_global_shortcuts();
-        let tray = app.configure_tray();
-        let window = if background_start
-            && (app.applied.preferences.background || app.applied.preferences.minimize_to_tray)
-        {
-            Task::none()
-        } else {
-            app.open_window()
-        };
-        (app, Task::batch([task, global, game_task, tray, window]))
+        self.controller = controller;
+        self.detection = detection;
+        self.game_monitor = game_monitor;
+        let global = self.start_global_shortcuts();
+        let tray = self.configure_tray();
+        Task::batch([task, global, game_task, tray])
     }
 
     fn initial(paths: Paths, saved: Option<Config>, feedback: Option<(String, bool)>) -> Self {
@@ -140,6 +153,7 @@ impl App {
         let discord_profile = discord::load(&paths.data);
         let discord_presence = discord::presence_enabled(&paths.data);
         Self {
+            setup: saved.is_none(),
             usage: None,
             presentation: Default::default(),
             window: None,
@@ -829,6 +843,16 @@ impl App {
                     );
                 }
             }
+            Message::SetupDevices(result) => {
+                if self.setup {
+                    self.detection = match result {
+                        Ok(info) => Detection::Ready(info),
+                        Err(error) => Detection::Unavailable(error),
+                    };
+                }
+            }
+            Message::WindowOpened(_) if self.setup => {}
+            Message::CloseRequested(_) if self.setup => return iced::exit(),
             Message::WindowOpened(id) => {
                 if self.window == Some(id) && matches!(self.page, Page::Library | Page::Home) {
                     return Task::batch([self.refresh_library(), self.load_art()]);
@@ -1511,14 +1535,13 @@ impl App {
                     self.action(action);
                 }
             }
-            Message::CopyShortcutCommand(action) => match std::env::current_exe() {
-                Ok(executable) => {
-                    let path = executable.to_string_lossy().replace('\'', "'\"'\"'");
+            Message::CopyShortcutCommand(action) => match desktop::shortcut_command() {
+                Ok(path) => {
                     self.feedback = Some((
                         "Command copied. Assign it in your desktop shortcut settings.".into(),
                         false,
                     ));
-                    return iced::clipboard::write(format!("'{path}' {}", action.name()));
+                    return iced::clipboard::write(format!("{path} {}", action.name()));
                 }
                 Err(error) => self.feedback = Some((error.to_string(), true)),
             },
@@ -1599,6 +1622,10 @@ impl App {
                     || self.applied.preferences.long_hotkey != snapshot.preferences.long_hotkey;
                 self.saved = Some(snapshot.clone());
                 self.applied = snapshot;
+                if self.setup {
+                    self.setup = false;
+                    return Task::batch([self.start_services(), self.refresh_library()]);
+                }
                 self.feedback = Some(("Settings saved.".into(), false));
                 if let Some(controller) = &self.controller
                     && let Err(error) = controller.configure(self.applied.clone())
@@ -1656,6 +1683,33 @@ mod tests {
     };
 
     #[test]
+    fn setup_is_private_until_saved_and_existing_profiles_skip_it() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let paths = Paths {
+            config: root.join("config.json"),
+            data: root.join("data"),
+            cache: root.join("cache"),
+            clips: root.join("clips"),
+            runtime: root.join("run"),
+        };
+        let mut app = App::initial(paths.clone(), None, None);
+        assert!(app.setup && app.controller.is_none() && app.game_monitor.is_none());
+        assert!(!app.draft.recording.microphone && !app.draft.preferences.autostart);
+        let _ = app.update(Message::Autostart(true));
+        let _ = app.update(Message::ReplayLength(90));
+        let _ = app.update(Message::Saved(app.draft.clone(), Err("read only".into())));
+        assert!(app.setup && app.feedback.is_some() && app.controller.is_none());
+        let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+        assert!(!paths.config.exists());
+        app.draft.save(&paths.config).unwrap();
+        let saved = Config::load(&paths.config).unwrap();
+        let loaded = App::initial(paths, saved, None);
+        assert!(!loaded.setup && loaded.draft.preferences.autostart);
+        assert_eq!(loaded.draft.recording.replay_seconds, 90);
+    }
+
+    #[test]
     fn desktop_layouts_render_offscreen() {
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path();
@@ -1696,18 +1750,20 @@ mod tests {
         assert!(app.clips[2].thumbnail.is_some());
         assert!(app.clips[1].thumbnail.is_none());
         app.release_thumbnails();
-        for (page, w, h) in [
-            (Page::Home, 378, 210),
-            (Page::Home, 960, 680),
-            (Page::Home, 1140, 800),
-            (Page::Home, 760, 550),
-            (Page::Library, 1140, 800),
-            (Page::Library, 760, 550),
-            (Page::Settings, 760, 550),
-            (Page::Recording, 760, 550),
-            (Page::Profile, 760, 550),
-            (Page::Games, 760, 550),
+        for (setup, page, w, h) in [
+            (true, Page::Home, 760, 550),
+            (false, Page::Home, 378, 210),
+            (false, Page::Home, 960, 680),
+            (false, Page::Home, 1140, 800),
+            (false, Page::Home, 760, 550),
+            (false, Page::Library, 1140, 800),
+            (false, Page::Library, 760, 550),
+            (false, Page::Settings, 760, 550),
+            (false, Page::Recording, 760, 550),
+            (false, Page::Profile, 760, 550),
+            (false, Page::Games, 760, 550),
         ] {
+            app.setup = setup;
             app.page = page;
             app.presentation.compact = w == 378;
             if w == 960 || w == 378 {
@@ -1758,7 +1814,11 @@ mod tests {
             assert_eq!(pixels.len(), w as usize * h as usize * 4);
             if let Some(dir) = std::env::var_os("CLIPFORGE_TEST_RENDER_DIR") {
                 std::fs::write(
-                    PathBuf::from(dir).join(format!("{page:?}-{w}x{h}.rgba")),
+                    PathBuf::from(dir).join(if setup {
+                        format!("Setup-{w}x{h}.rgba")
+                    } else {
+                        format!("{page:?}-{w}x{h}.rgba")
+                    }),
                     pixels,
                 )
                 .unwrap();

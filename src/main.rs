@@ -24,10 +24,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let paths = Paths::discover()?;
     let command = std::env::args().nth(1);
+    let setup = command.as_deref() == Some("--setup");
     let background = command.as_deref() == Some("--background");
     if let Some(command) = command
         .as_ref()
-        .filter(|command| !matches!(command.as_str(), "open" | "--background"))
+        .filter(|command| !matches!(command.as_str(), "open" | "--background" | "--setup"))
     {
         return match command.as_str() {
             "--version" => {
@@ -87,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "clipforge [--version | register | doctor | home-check | library-check | games-check | start | long-toggle | save | stop | status | open | quit | --background]"
+                    "clipforge [--setup | --version | register | doctor | home-check | library-check | games-check | start | long-toggle | save | stop | status | open | quit | --background]"
                 );
                 Ok(())
             }
@@ -98,6 +99,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
         };
+    }
+    if setup
+        && paths.runtime.join("control.sock").exists()
+        && recorder::cli(&paths, recorder::Action::Status).is_ok()
+    {
+        return Err("Quit ClipForge before running setup again.".into());
     }
     if !background
         && paths.runtime.join("control.sock").exists()
@@ -113,13 +120,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app_theme = theme::clipforge();
     iced::daemon(
-        move || App::new(paths.clone(), background),
+        move || App::new(paths.clone(), background, setup),
         App::update,
         app_view,
     )
     .title(|_: &App, _| "ClipForge".to_owned())
     .theme(move |_: &App, _| app_theme.clone())
     .subscription(|app| {
+        if app.setup {
+            return window::close_requests().map(message::Message::CloseRequested);
+        }
         Subscription::batch([
             hotkeys::subscription(app),
             presentation::clock(app),

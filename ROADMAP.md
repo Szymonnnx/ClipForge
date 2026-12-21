@@ -94,3 +94,12 @@ The initial recording implementation builds successfully with GPU Screen Recorde
 Per-game profiles, automatic grouping, custom themes, optional clip sharing and self-hosted synchronization.
 
 After completing the Linux application, port ClipForge to Windows using platform-specific recording, audio, shortcut and desktop integrations while sharing the configuration, library and GUI code where practical.
+
+## 0.2.1 — First launch and distribution
+
+- [x] Welcome screen with display, clip length, startup, background and audio choices. Delay recording services until settings are saved.
+- [x] Preserve existing profiles and allow explicit review with `--setup`.
+- [x] Build a standalone Linux binary and verify a local Flatpak host launcher through temporary import.
+- [x] Add a GitHub Actions workflow for AppImage, Flatpak, native archive and Arch package.
+- [ ] Verify the first GitHub Actions build and AppImage launch on different desktops.
+- [ ] Test Flatpak launch, host integration and removal in a graphical session. Explore a sandboxed frontend with a separate native recording service.
