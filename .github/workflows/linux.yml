@@ -40,12 +40,16 @@ jobs:
           ./packaging/portable.sh appimage runtime-x86_64
       - name: Build Arch package from the same binary
         run: |
-          mkdir -p "$RUNNER_TEMP/arch"
-          tar -xzf "dist/ClipForge-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/arch" --strip-components=2 "ClipForge-$VERSION-linux-x86_64/arch"
-          docker run --rm -v "$RUNNER_TEMP/arch:/pkg" -w /pkg archlinux:base-devel bash -ec '
+          # Either binary path can be the hard-link target. Preserve both archive paths.
+          name="ClipForge-$VERSION-linux-x86_64"
+          stage=$(mktemp -d "$RUNNER_TEMP/clipforge.XXXXXXXX")
+          tar -xzf "dist/$name.tar.gz" -C "$stage"
+          arch="$stage/$name/arch"
+          cmp "$arch/clipforge" "dist/$name"
+          docker run --rm -v "$arch:/pkg" -w /pkg archlinux:base-devel bash -ec '
             chown -R nobody /pkg
             runuser -u nobody -- makepkg --nodeps --clean --noconfirm'
-          cp "$RUNNER_TEMP"/arch/*.pkg.tar.zst dist/
+          cp "$arch"/*.pkg.tar.zst dist/
           cd dist
           sha256sum ./ClipForge-* ./clipforge-*.pkg.tar.zst > SHA256SUMS
           sha256sum -c SHA256SUMS
