@@ -33,7 +33,7 @@ pub fn statistics(app: &App) -> Element<'_, Message> {
         content = content.push(empty(
             GAMES,
             "No game activity yet",
-            "Launch a game while ClipForge is running to start tracking play time.",
+            "Launch a game while MangoClips is running to start tracking play time.",
         ));
     }
     let max_time = app
@@ -46,8 +46,11 @@ pub fn statistics(app: &App) -> Element<'_, Message> {
         .max(1);
     for stat in app.games.stats.iter() {
         let active = app.games.running.iter().any(|game| game.id == stat.game.id);
-        content =
-            content.push(panel(
+        let id = &stat.game.id;
+        let editing =
+            app.profile_game.as_ref() == Some(id) && app.page == crate::message::Page::Games;
+        let mut body =
+            column![
                 row![
                     icon(
                         GAMES,
@@ -72,13 +75,35 @@ pub fn statistics(app: &App) -> Element<'_, Message> {
                         muted(format!("{} clips", stat.clips))
                     ]
                     .spacing(3),
+                    button(if editing {
+                        "Done"
+                    } else if app.draft.preferences.profiles.contains_key(id) {
+                        "Custom"
+                    } else {
+                        "Replay"
+                    })
+                    .padding(8)
+                    .style(theme::secondary)
+                    .on_press(Message::EditProfile(id.clone())),
                     button("Clips").style(theme::secondary).padding(8).on_press(
                         Message::GameFilter(super::GameFilter::Game(stat.game.clone()))
                     ),
                 ]
                 .spacing(12)
-                .align_y(Alignment::Center),
-            ));
+                .align_y(Alignment::Center)
+            ]
+            .spacing(12);
+        if editing {
+            let profile = app.draft.replay_profile(Some(id));
+            let first = id.clone();
+            let second = id.clone();
+            body=body.push(row![
+                choice("Clip seconds",crate::config::REPLAY_LENGTHS,profile.seconds,move|seconds|Message::SetProfile(first.clone(),Some(crate::config::ReplayProfile{seconds,..profile}))),
+                choice("FPS",crate::config::FRAME_RATES,profile.fps,move|fps|Message::SetProfile(second.clone(),Some(crate::config::ReplayProfile{fps,..profile}))),
+                button("Use defaults").padding(10).style(theme::secondary).on_press(Message::SetProfile(id.clone(),None))
+            ].spacing(10).align_y(Alignment::End)).push(muted("Applies next time Instant Replay starts. Full recordings keep global settings."));
+        }
+        content = content.push(panel(body));
     }
     content.into()
 }

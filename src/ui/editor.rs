@@ -1,7 +1,7 @@
 use super::{components::*, timeline::Timeline};
 use crate::{
     app::App,
-    editor::{Editor, ExportMode, ExportQuality, filmstrip::Filmstrip},
+    editor::{Editor, ExportMode, ExportQuality, Framing, filmstrip::Filmstrip},
     message::Message,
     player::Control,
     theme,
@@ -89,7 +89,8 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         slider(0..=100, app.player_volume, |v| Message::PlayerControl(
             Control::Volume(v)
         ))
-        .width(110),
+        .width(110)
+        .on_release(Message::FinishChange),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -129,7 +130,11 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
     let saved = app.edits_saved(editor);
     let mut content = column![
         row![
-            title(title_text).width(Fill),
+            title(title_text).width(Fill).height(25),
+            button("Undo")
+                .padding([9, 12])
+                .style(theme::secondary)
+                .on_press_maybe(editor.can_undo().then_some(Message::EditorUndo)),
             button(if app.saving_edits {
                 "Saving…"
             } else if saved {
@@ -143,7 +148,15 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
                 (!app.saving_edits && !saved && editor.duration > 0.0)
                     .then_some(Message::SaveEdits)
             ),
-            button("Expand video")
+            button(if editor.export_panel {
+                "Timeline"
+            } else {
+                "Mix & export"
+            })
+            .style(theme::primary)
+            .padding([9, 12])
+            .on_press(Message::EditorPanel),
+            button("Expand")
                 .style(theme::secondary)
                 .padding([9, 12])
                 .on_press(Message::ToggleExpandedPreview),
@@ -166,14 +179,51 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             .size(12)
             .color(theme::WARNING)
             .into(),
-        Filmstrip::Ready(_) => muted("Drag the purple grips below the frames").into(),
+        Filmstrip::Ready(_) => muted(format!(
+            "{} – {}",
+            time(editor.offset),
+            time(editor.offset + editor.span())
+        ))
+        .size(13)
+        .into(),
     };
     let trim = column![
         row![
             section(REPLAY, "Trim clip"),
             Space::new().width(Fill),
-            strip_status
+            strip_status,
+            Space::new().width(Fill),
+            button("‹")
+                .padding([4, 10])
+                .style(theme::secondary)
+                .on_press_maybe(
+                    (editor.offset > 0.).then_some(Message::EditorWindow(editor.zoom, -1))
+                ),
+            button("−")
+                .padding([4, 10])
+                .style(theme::secondary)
+                .on_press_maybe(
+                    (editor.zoom > 1).then_some(Message::EditorWindow(editor.zoom / 2, 0))
+                ),
+            button(text(format!("{}×", editor.zoom)).size(14))
+                .padding([4, 9])
+                .style(theme::secondary)
+                .on_press(Message::EditorWindow(1, 0)),
+            button("+")
+                .padding([4, 10])
+                .style(theme::secondary)
+                .on_press_maybe(
+                    (editor.zoom < 16).then_some(Message::EditorWindow(editor.zoom * 2, 0))
+                ),
+            button("›")
+                .padding([4, 10])
+                .style(theme::secondary)
+                .on_press_maybe(
+                    (editor.offset + editor.span() < editor.duration - 0.0001)
+                        .then_some(Message::EditorWindow(editor.zoom, 1))
+                ),
         ]
+        .spacing(6)
         .align_y(Alignment::Center),
         Timeline::view(editor),
         row![
@@ -223,7 +273,50 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             .width(Fill)
             .into()
     };
-    let mut export_controls = column![
+    let audio: Element<'_, Message> = match &editor.audio {
+        Some(Ok(info)) if info.tracks == 2 => {
+            let mut mixer = column![
+                row![
+                    iced::widget::toggler(editor.mix.is_some())
+                        .label("Mix both tracks")
+                        .on_toggle(Message::Mix),
+                    Space::new().width(Fill),
+                    muted(if editor.mix.is_some() {
+                        "Export one mixed audio track"
+                    } else {
+                        "Keep separate tracks"
+                    })
+                ]
+                .align_y(Alignment::Center)
+            ]
+            .spacing(10);
+            if let Some([game, mic]) = editor.mix {
+                mixer = mixer.push(
+                    row![
+                        muted(format!("1 · Game {game}%")),
+                        slider(0..=100, game, |v| Message::TrackVolume(0, v))
+                            .on_release(Message::ApplyMix),
+                        muted(format!("2 · Mic {mic}%")),
+                        slider(0..=100, mic, |v| Message::TrackVolume(1, v))
+                            .on_release(Message::ApplyMix),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(10),
+                );
+            }
+            mixer.into()
+        }
+        Some(Ok(info)) => muted(match info.tracks {
+            0 => "No audio stream",
+            1 => "One audio track · Use master volume above",
+            _ => "Multiple tracks · Original streams preserved",
+        })
+        .into(),
+        Some(Err(e)) => muted(e).color(theme::WARNING).into(),
+        None => muted("Reading audio…").into(),
+    };
+    let export_controls = column![
+        audio,
         row![
             choice(
                 "Cut mode",
@@ -232,6 +325,12 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
                 Message::ExportMode
             ),
             quality,
+            choice(
+                "Framing",
+                [Framing::Original, Framing::Portrait].as_slice(),
+                editor.framing,
+                Message::Framing
+            ),
             column![
                 muted("Filename (.mp4)"),
                 text_input("Clip name", &editor.name)
@@ -247,6 +346,8 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             muted(match editor.mode {
                 ExportMode::Fast if app.player_volume != 100 => "Choose Exact for volume changes.",
                 ExportMode::Fast => "Fast cut may include extra footage.",
+                ExportMode::Exact if editor.framing == Framing::Portrait =>
+                    "Vertical · 1080 × 1920 · Center crop",
                 ExportMode::Exact => "Exact cut · Re-encodes video and audio.",
             }),
             Space::new().width(Fill),
@@ -277,21 +378,23 @@ pub fn view<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         .align_y(Alignment::Center)
     ]
     .spacing(10);
+    content = if editor.export_panel {
+        content.push(
+            container(export_controls)
+                .style(theme::panel)
+                .padding(14)
+                .width(Fill),
+        )
+    } else {
+        content.push(container(trim).style(theme::panel).padding(12).width(Fill))
+    };
     if let Some((notice, error)) = &app.export_notice {
-        export_controls = export_controls.push(text(notice).size(14).color(if *error {
+        content = content.push(text(notice).size(14).color(if *error {
             theme::WARNING
         } else {
             theme::SUCCESS
         }));
     }
-    content = content
-        .push(container(trim).style(theme::panel).padding(10).width(Fill))
-        .push(
-            container(export_controls)
-                .style(theme::panel)
-                .padding(10)
-                .width(Fill),
-        );
     if let Some(error) = &app.library_error {
         content = content.push(text(error).size(14).color(theme::WARNING));
     }

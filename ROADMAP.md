@@ -1,4 +1,4 @@
-# ClipForge roadmap
+# MangoClips roadmap
 
 Work proceeds one milestone at a time.
 
@@ -73,7 +73,7 @@ The initial recording implementation builds successfully with GPU Screen Recorde
 - [x] Lazy libmpv loading, event-driven preview, bounded thumbnail loading and cached low-frequency game scanning.
 - [x] Benchmark CLI library scanning: 55.12 MiB → 11.31 MiB peak child RSS on eight cached clips.
 - [x] Cache library ordering and reuse visible previews. Add session artwork and recording controls to Home.
-- [x] Test shortcut conflicts, local dispatch, game transitions and replay duration limits. Include ClipForge CPU in session reports.
+- [x] Test shortcut conflicts, local dispatch, game transitions and replay duration limits. Include MangoClips CPU in session reports.
 - [x] Responsive clip grid, Home previews for up to three recent videos, shared game statistics and cached filters.
 - [x] Offscreen rendering tests for six pages, including narrow Home and Library views. Verify thumbnail reuse and recent selection.
 - [x] Record CLI benchmark results for home-check, library-check and games-check in README.
@@ -87,13 +87,13 @@ The initial recording implementation builds successfully with GPU Screen Recorde
 - [x] NVIDIA per-process snapshot reporting when available.
 - [ ] Verify on GNOME Wayland, Plasma, Sway, Hyprland and X11. Test installation on older glibc distributions and verify stream volume on PipeWire-Pulse.
 - [ ] Explore signed builds targeting an older Linux baseline.
-- [x] Opt-in folder targets and Trash-based retention for unchanged ClipForge captures.
+- [x] Opt-in folder targets and Trash-based retention for unchanged MangoClips captures.
 
 ## Later
 
 Per-game profiles, automatic grouping, custom themes, optional clip sharing and self-hosted synchronization.
 
-After completing the Linux application, port ClipForge to Windows using platform-specific recording, audio, shortcut and desktop integrations while sharing the configuration, library and GUI code where practical.
+After completing the Linux application, port MangoClips to Windows using platform-specific recording, audio, shortcut and desktop integrations while sharing the configuration, library and GUI code where practical.
 
 ## 0.2.1 — First launch and distribution
 
@@ -103,3 +103,53 @@ After completing the Linux application, port ClipForge to Windows using platform
 - [x] Add a GitHub Actions workflow for AppImage, Flatpak, native archive and Arch package.
 - [ ] Verify the first GitHub Actions build and AppImage launch on different desktops.
 - [ ] Test Flatpak launch, host integration and removal in a graphical session. Explore a sandboxed frontend with a separate native recording service.
+
+## 0.3.0 — Updates, game profiles and performance
+
+- [x] Opt-in startup checks and on-demand GitHub release lookup. Verify supported direct downloads before replacing the local file.
+- [x] Per-game duration and FPS, Proton compatibility path detection, optional cached Steam headers.
+- [x] Larger session artwork, replay profile indicator and quick playback from indexed clip notices.
+- [x] One SQLite invocation for a cached library read. Read only the required fields in Heroic metadata. Record before and after CLI measurements in the README.
+- [ ] Verify a real upgrade across two published releases, Steam image downloads and live game switching on Wayland and X11.
+- [ ] Measure input latency, VRAM and game frame times on physical GPUs. Revisit scrolling after interactive profiling.
+
+### Library and motion polish
+
+- [x] Add game and local-day groupings, selection across pages, bulk favorites and file clipboard integration with text fallback.
+- [x] Queue file drops on supported window backends and keep import available everywhere.
+- [x] Add dashboard and navigation transitions, hover feedback, a timed save notice and a reduced motion preference.
+- [x] Suspend automatic Home refreshes while gaming and display the last session's CPU, memory and available VRAM samples.
+- [x] Render README screenshots from synthetic data, without personal footage.
+- [ ] Validate file paste across KDE and GNOME, and interactive motion and frame pacing with a live game.
+
+### Save overlay and memory use
+
+- [x] Add a click-through save panel for Wayland layer shell and X11, monitor selection by connector name, four corners, test mode and desktop notification fallback.
+- [x] Animate the panel, page transitions, session art and thumbnail hover. Respect reduced motion and drop inactive hover work.
+- [x] Bound local playback buffering, recycle preview memory after the last viewer releases it and share filmstrip storage. Cancel obsolete editor work.
+- [x] Defer library refreshes during background saves. Reuse the thumbnail cache between save notices and Library.
+- [x] Check presentation and clipping offscreen, decode sample media and document isolated release playback memory in README.
+- [ ] Verify keyboard focus and click-through in full-screen games on Plasma, Sway, Hyprland and X11. Check GNOME fallback, HiDPI, two displays and rapid saves during long recording.
+- [ ] Compare live game frame times, CPU, RSS and VRAM with the overlay on and off on the same system.
+
+
+## 0.4.0 — MangoClips
+
+- [x] Rebrand the desktop app, icons, profiles, installer, release assets, update checks, overlay and tray. Preserve previous user data and external service identifiers.
+- [x] Use subdued amber controls, leaf green indicators, dark neutral surfaces and dark text on primary buttons.
+- [x] Add opt-in, offline voice command training, a dry run, a microphone status and profile removal. Gate saves on active game replay and reject stale callbacks.
+- [x] Test simulated audio, cancellation, configuration compatibility and synthetic speech. Render the new screens offscreen.
+- [ ] Verify on a live gaming microphone with different accents, headset noise and speaker bleed. Check CPU use, false triggers and missed commands during a game.
+- [ ] Update the external Discord name and icon, then verify the branded build on GitHub before publication.
+
+## 0.5.0 — Linux editing and in-game feedback
+
+- [x] Add an opt-in microphone meter for training and tests, adjustable matching and steady-tone rejection. Check all settings against synthetic command samples.
+- [x] Zoom around the playhead, pan the timeline, show a cached waveform, undo edits and save mix and framing settings.
+- [x] Preview a center crop and export a vertical MP4. Allow independent levels for two separate tracks. Test the export and audio level with FFmpeg.
+- [x] Animate the mango badge, add game and replay notices, selectable size and duration, and optional local WAV cues.
+- [x] Exercise offscreen UI layouts and measure isolated player RSS. Retest the installer with an earlier configuration.
+- [ ] Verify on a live Wayland and X11 desktop. Measure FPS, CPU, RSS and VRAM while playing with voice control on and off. Check audio cues, latency and recognition with real headsets.
+- [x] Preview the release in a temporary clone and verify migration, atomic branch and tag updates, and conflict handling with a local Git remote.
+- [ ] Publish the reviewed Linux build on GitHub, verify AppImage and upgrade paths and test update discovery from a previous installation.
+- [ ] Plan Windows support around platform interfaces for capture, audio input, global shortcuts, notifications, game discovery and installation. Keep the editor and library shared.

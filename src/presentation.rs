@@ -8,6 +8,10 @@ use std::{
 
 #[derive(Default)]
 pub struct Presentation {
+    pub scrolled: Option<Instant>,
+    pub entered: Option<Instant>,
+    pub deferred: bool,
+    pub last_frame: Option<Instant>,
     pub compact: bool,
     pub source: Option<String>,
     pub previous_size: Option<iced::Size>,
@@ -27,6 +31,7 @@ impl Presentation {
         self.frames.clear();
         self.requested = false;
         self.frame = 0;
+        self.last_frame = None;
     }
     pub fn elapsed(&self) -> String {
         let n = self.started.map_or(0, |t| t.elapsed().as_secs());
@@ -45,20 +50,55 @@ impl Presentation {
     }
 }
 
+pub fn ease(start: Instant, duration: f32) -> f32 {
+    1. - (1. - (start.elapsed().as_secs_f32() / duration).min(1.)).powi(3)
+}
+
+// A short overshoot, then a soft landing with zero final velocity.
+pub fn spring(seconds: f32) -> f32 {
+    let x = (seconds / 0.36).clamp(0., 1.);
+    1. - (1. - x).powi(2) * (1. - 2.4 * x)
+}
+
+pub fn entrance(app: &App) -> f32 {
+    if app.lean() || app.effective_config().preferences.reduce_motion {
+        return 1.;
+    }
+    app.presentation
+        .entered
+        .map_or(1., |t| spring(t.elapsed().as_secs_f32()))
+}
+
 pub fn clock(app: &App) -> Subscription<Message> {
     let state = &app.presentation;
-    if !app.visible() {
+    if !app.visible() || app.setup {
         return Subscription::none();
     }
-    let ms = if state
+    let animated = !app.lean() && !app.effective_config().preferences.reduce_motion;
+    let life = u128::from(app.effective_config().preferences.overlay_time.ms());
+    let toast = state
         .toast
         .as_ref()
-        .is_some_and(|(t, _, _)| t.elapsed().as_millis() < 240)
+        .map(|(at, _, _)| at.elapsed().as_millis());
+    if animated
+        && (state
+            .entered
+            .is_some_and(|at| at.elapsed().as_millis() < 370)
+            || state
+                .hover
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed().as_millis() < 170)
+            || toast.is_some_and(|t| !(370..life - 200).contains(&t)))
     {
-        32
-    } else if state.hover.is_some() {
+        return iced::window::frames().map(|_| Message::Pulse);
+    }
+    let ms = if toast.is_some() && animated {
+        80
+    } else if state.hover.is_some() && (!state.requested || !state.frames.is_empty()) {
         190
-    } else if state.toast.is_some() || state.started.is_some() {
+    } else if toast.is_some()
+        || (state.started.is_some() && (state.compact || app.page == crate::message::Page::Home))
+    {
         1000
     } else {
         return Subscription::none();
@@ -66,7 +106,7 @@ pub fn clock(app: &App) -> Subscription<Message> {
     Subscription::run_with(ms, |&millis: &u64| {
         let (mut tx, rx) = mpsc::channel(1);
         let _ = std::thread::Builder::new()
-            .name("clipforge-visible-clock".into())
+            .name("mangoclips-visible-clock".into())
             .spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_millis(millis));

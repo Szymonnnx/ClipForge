@@ -46,7 +46,7 @@ impl Runtime {
             .map_err(|error| error.to_string())?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
             return Err(
-                "ClipForge is already running, or its control directory cannot be locked.".into(),
+                "MangoClips is already running, or its control directory cannot be locked.".into(),
             );
         }
 
@@ -127,10 +127,10 @@ pub fn listen(listener: UnixListener, jobs: mpsc::Sender<Job>, shutdown: &Atomic
             let (reply, result) = mpsc::sync_channel(1);
             let deadline = Instant::now() + Duration::from_secs(20);
             jobs.send(Job::External(action, reply, deadline))
-                .map_err(|_| "ClipForge is shutting down.")?;
+                .map_err(|_| "MangoClips is shutting down.")?;
             result
                 .recv_timeout(Duration::from_secs(20))
-                .map_err(|_| "ClipForge did not answer.")?
+                .map_err(|_| "MangoClips did not answer.")?
         })();
         let _ = serde_json::to_writer(&mut stream, &response);
         let _ = stream.write_all(b"\n");
@@ -139,7 +139,7 @@ pub fn listen(listener: UnixListener, jobs: mpsc::Sender<Job>, shutdown: &Atomic
 
 pub fn send_cli(directory: &Path, action: Action) -> Result<String, String> {
     let mut stream = UnixStream::connect(directory.join(CONTROL_SOCKET))
-        .map_err(|_| "Open ClipForge before issuing replay commands.".to_owned())?;
+        .map_err(|_| "Open MangoClips before issuing replay commands.".to_owned())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(22)))
         .map_err(|error| error.to_string())?;
@@ -153,7 +153,7 @@ pub fn send_cli(directory: &Path, action: Action) -> Result<String, String> {
         .read_line(&mut response)
         .map_err(|error| error.to_string())?;
     serde_json::from_str::<Result<String, String>>(&response)
-        .map_err(|error| format!("Invalid ClipForge response: {error}"))?
+        .map_err(|error| format!("Invalid MangoClips response: {error}"))?
 }
 
 /// GSR replies only after it has finished writing the requested file.

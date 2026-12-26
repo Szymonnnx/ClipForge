@@ -13,7 +13,7 @@ MENU = 'com.canonical.dbusmenu'
 class Menu(dbus.service.Object):
     @dbus.service.method(MENU, in_signature='iias', out_signature='u(ia{sv}av)')
     def GetLayout(self, parent_id, recursion_depth, property_names):
-        nodes = [dbus.Struct((dbus.Int32(1), dbus.Dictionary({'label': 'Open ClipForge'}, signature='sv'), dbus.Array([], signature='v'))), dbus.Struct((dbus.Int32(2), dbus.Dictionary({'label': 'Quit ClipForge'}, signature='sv'), dbus.Array([], signature='v')))]
+        nodes = [dbus.Struct((dbus.Int32(1), dbus.Dictionary({'label': 'Open MangoClips'}, signature='sv'), dbus.Array([], signature='v'))), dbus.Struct((dbus.Int32(2), dbus.Dictionary({'label': 'Quit MangoClips'}, signature='sv'), dbus.Array([], signature='v')))]
         return dbus.UInt32(1), dbus.Struct((dbus.Int32(0), dbus.Dictionary({}, signature='sv'), dbus.Array(nodes, signature='v')))
 
     @dbus.service.method(MENU, in_signature='i', out_signature='b')
@@ -31,7 +31,7 @@ class Menu(dbus.service.Object):
 
 class Item(dbus.service.Object):
     def properties(self):
-        return {'Category': 'ApplicationStatus', 'Id': 'clipforge', 'Title': 'ClipForge', 'Status': 'Active', 'IconName': 'clipforge', 'Menu': dbus.ObjectPath('/Menu'), 'ItemIsMenu': dbus.Boolean(False), 'WindowId': dbus.Int32(0), 'ToolTip': dbus.Struct(('clipforge', dbus.Array([], signature='(iiay)'), 'ClipForge', 'Gaming clips and activity'))}
+        return {'Category': 'ApplicationStatus', 'Id': 'mangoclips', 'Title': 'MangoClips', 'Status': 'Active', 'IconName': 'mangoclips', 'Menu': dbus.ObjectPath('/Menu'), 'ItemIsMenu': dbus.Boolean(False), 'WindowId': dbus.Int32(0), 'ToolTip': dbus.Struct(('mangoclips', dbus.Array([], signature='(iiay)'), 'MangoClips', 'Gaming clips and activity'))}
 
     @dbus.service.method(PROPERTIES, in_signature='s', out_signature='a{sv}')
     def GetAll(self, interface):
@@ -68,4 +68,4 @@ try:
     print('ready', flush=True)
     GLib.MainLoop().run()
 except Exception:
-    print('System tray unavailable. Use clipforge open.', flush=True)
+    print('System tray unavailable. Use mangoclips open.', flush=True)

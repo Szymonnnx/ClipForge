@@ -153,7 +153,7 @@ impl Capabilities {
     }
 }
 
-fn parse_info(version: String, output: &str) -> Capabilities {
+pub(super) fn parse_info(version: String, output: &str) -> Capabilities {
     let mut info = Capabilities {
         version,
         vendor: "unknown".into(),

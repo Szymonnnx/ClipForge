@@ -104,7 +104,7 @@ impl Presence {
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(45))
         {
             self.last = Some(Instant::now());
-            let activity = game.map(|game| json!({"type":0,"details":game.name.chars().take(120).collect::<String>(),"state":"Playing with ClipForge","timestamps":{"start":self.since}})).unwrap_or(Value::Null);
+            let activity = game.map(|game| json!({"type":0,"details":game.name.chars().take(120).collect::<String>(),"state":"Playing with MangoClips","timestamps":{"start":self.since}})).unwrap_or(Value::Null);
             self.nonce += 1;
             let nonce = self.nonce.to_string();
             let payload = json!({"cmd":"SET_ACTIVITY","args":{"pid":std::process::id(),"activity":activity},"nonce":&nonce});

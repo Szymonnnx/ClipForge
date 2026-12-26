@@ -89,7 +89,7 @@ impl GlobalShortcuts {
         std::fs::create_dir_all(&applications).map_err(|error| error.to_string())?;
         let exec = crate::desktop::desktop_command()?;
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=ClipForge\nExec={exec}\nNoDisplay=true\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=MangoClips\nExec={exec}\nNoDisplay=true\nTerminal=false\n"
         );
         let desktop = applications.join("io.clipforge.ClipForge.desktop");
         if !desktop.exists() {

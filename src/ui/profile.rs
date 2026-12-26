@@ -23,10 +23,10 @@ fn avatar(app: &App, size: u32) -> Element<'_, Message> {
             text(if app.discord_profile.is_some() {
                 "●"
             } else {
-                "C"
+                "M"
             })
             .size(size / 2)
-            .color(theme::TEXT),
+            .color(theme::BACKGROUND),
         )
         .center(size)
         .style(|_| container::Style {

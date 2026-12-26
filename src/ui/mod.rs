@@ -63,7 +63,8 @@ fn full(app: &App) -> Element<'_, Message> {
         Page::Settings => settings::view(app),
     };
 
-    let has_preferences = matches!(app.page, Page::Recording | Page::Settings);
+    let has_preferences = matches!(app.page, Page::Recording | Page::Settings)
+        || (app.page == Page::Games && app.dirty());
     let mut content = column![].spacing(12).width(Fill);
     if let Some((message, is_error)) = &app.feedback
         && !has_preferences
@@ -77,12 +78,18 @@ fn full(app: &App) -> Element<'_, Message> {
     }
     content = content.push(page);
 
+    let offset = 9. * (1. - crate::presentation::entrance(app));
     let scroll = scrollable(
         container(
             container(content)
                 .width(Fill)
                 .max_width(1064)
-                .padding([12, 22]),
+                .padding(iced::Padding {
+                    top: 12. + offset,
+                    bottom: 12. - offset,
+                    left: 22.,
+                    right: 22.,
+                }),
         )
         .center_x(Fill),
     )
@@ -90,6 +97,12 @@ fn full(app: &App) -> Element<'_, Message> {
     .width(Fill)
     .height(Fill);
 
+    let scroll =
+        if matches!(app.page, Page::Library | Page::Home) && app.presentation.hover.is_some() {
+            scroll.on_scroll(|_| Message::Scrolled)
+        } else {
+            scroll
+        };
     let label = match app.page {
         Page::Home => "Home",
         Page::Library => "Library",
@@ -103,6 +116,19 @@ fn full(app: &App) -> Element<'_, Message> {
             row![
                 components::heading(label),
                 Space::new().width(Fill),
+                if matches!(app.updates, crate::updates::State::Available(_))
+                    && app.page != Page::Settings
+                {
+                    container(
+                        iced::widget::button(text("Update available").size(13))
+                            .padding([8, 12])
+                            .style(theme::primary)
+                            .on_press(Message::Navigate(Page::Settings)),
+                    )
+                    .padding(iced::Padding::default().right(10))
+                } else {
+                    container(Space::new().width(0))
+                },
                 iced::widget::button(text("Compact").size(13))
                     .padding([8, 12])
                     .style(theme::secondary)
@@ -136,7 +162,13 @@ fn full(app: &App) -> Element<'_, Message> {
     }
 
     row![
-        sidebar::view(app.page, &app.replay, app.long_recording),
+        sidebar::view(
+            crate::presentation::entrance(app),
+            app.page,
+            &app.replay,
+            app.long_recording,
+            app.voice.ready
+        ),
         main
     ]
     .height(Fill)

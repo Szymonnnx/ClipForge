@@ -9,7 +9,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let intro = row![
         icon(LOGO, 48, None),
         column![
-            heading("Welcome to ClipForge"),
+            heading("Welcome to MangoClips"),
             muted("Set up your first clips. You can change these options later.")
         ]
         .spacing(3)

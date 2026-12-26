@@ -26,7 +26,7 @@ def emit(kind, value):
     print(json.dumps({"kind": kind, "value": value}), flush=True)
 
 def token():
-    return "clipforge_" + uuid.uuid4().hex
+    return "mangoclips_" + uuid.uuid4().hex
 
 def response(code, results, path=None):
     global session
@@ -41,8 +41,8 @@ def response(code, results, path=None):
         session = str(results["session_handle"])
         try:
             shortcuts = dbus.Array([
-                ("save", {"description": dbus.String("Save ClipForge replay"), "preferred_trigger": dbus.String(sys.argv[1])}),
-                ("long-toggle", {"description": dbus.String("Start/stop ClipForge long recording"), "preferred_trigger": dbus.String(sys.argv[2])}),
+                ("save", {"description": dbus.String("Save MangoClips replay"), "preferred_trigger": dbus.String(sys.argv[1])}),
+                ("long-toggle", {"description": dbus.String("Start/stop MangoClips long recording"), "preferred_trigger": dbus.String(sys.argv[2])}),
             ], signature="(sa{sv})")
             request = portal.BindShortcuts(dbus.ObjectPath(session), shortcuts, "", {"handle_token": token()})
             requests[str(request)] = "bind"

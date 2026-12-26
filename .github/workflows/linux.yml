@@ -26,7 +26,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           ./packaging/release.sh
-          version=$(target/release/clipforge --version | cut -d' ' -f2)
+          version=$(target/release/mangoclips --version | cut -d' ' -f2)
           if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Verify the official AppImage runtime and package
@@ -41,17 +41,17 @@ jobs:
       - name: Build Arch package from the same binary
         run: |
           # Either binary path can be the hard-link target. Preserve both archive paths.
-          name="ClipForge-$VERSION-linux-x86_64"
-          stage=$(mktemp -d "$RUNNER_TEMP/clipforge.XXXXXXXX")
+          name="MangoClips-$VERSION-linux-x86_64"
+          stage=$(mktemp -d "$RUNNER_TEMP/mangoclips.XXXXXXXX")
           tar -xzf "dist/$name.tar.gz" -C "$stage"
           arch="$stage/$name/arch"
-          cmp "$arch/clipforge" "dist/$name"
+          cmp "$arch/mangoclips" "dist/$name"
           docker run --rm -v "$arch:/pkg" -w /pkg archlinux:base-devel bash -ec '
             chown -R nobody /pkg
             runuser -u nobody -- makepkg --nodeps --clean --noconfirm'
           cp "$arch"/*.pkg.tar.zst dist/
           cd dist
-          sha256sum ./ClipForge-* ./clipforge-*.pkg.tar.zst > SHA256SUMS
+          sha256sum ./MangoClips-* ./mangoclips-*.pkg.tar.zst > SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -74,4 +74,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "ClipForge $GITHUB_REF_NAME for Linux" --notes-file packaging/RELEASE.md dist/*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "MangoClips $GITHUB_REF_NAME for Linux" --notes-file packaging/RELEASE.md dist/*

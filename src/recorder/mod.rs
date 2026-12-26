@@ -4,7 +4,8 @@ mod display;
 pub use display::ACTIVE;
 mod ipc;
 mod performance;
-mod sound;
+pub use performance::last_report;
+pub(crate) mod sound;
 
 use crate::{
     config::{Config, Paths},
@@ -15,8 +16,8 @@ use backend::{CaptureMode, Session};
 use iced::futures::channel::mpsc as events;
 use sound::Cue;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -69,6 +70,7 @@ impl LongState {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Notice(crate::hud::Notice),
     Detection(Detection),
     State(ReplayState),
     LongState(LongState, Option<String>),
@@ -123,7 +125,7 @@ impl Action {
 
 enum Job {
     Probe,
-    Configure(Config),
+    Configure(Box<Config>),
     GameChanged,
     LongFinished(u64, Result<PathBuf, String>),
     Action(Action),
@@ -154,7 +156,7 @@ impl Recorder {
         let worker_jobs = jobs.clone();
         let worker_shutdown = shutdown.clone();
         let worker = thread::Builder::new()
-            .name("clipforge-recorder".into())
+            .name("mangoclips-recorder".into())
             .spawn(move || {
                 Worker {
                     paths,
@@ -181,7 +183,7 @@ impl Recorder {
         let listener_jobs = jobs.clone();
         let listener_shutdown = shutdown.clone();
         let listener = match thread::Builder::new()
-            .name("clipforge-control".into())
+            .name("mangoclips-control".into())
             .spawn(move || {
                 ipc::listen(listener, listener_jobs, &listener_shutdown);
             }) {
@@ -209,7 +211,7 @@ impl Recorder {
     }
 
     pub fn configure(&self, config: Config) -> Result<(), String> {
-        self.send(Job::Configure(config))
+        self.send(Job::Configure(Box::new(config)))
     }
 
     pub fn game_changed(&self) {
@@ -260,6 +262,7 @@ enum Phase {
 }
 
 struct Capture {
+    replay_game: Option<String>,
     session: Session,
     mode: CaptureMode,
     phase: Phase,
@@ -313,7 +316,10 @@ impl Worker {
 
     fn cue(&self, cue: Cue) {
         if self.config.preferences.recording_sounds {
-            sound::play(&self.paths.cache, cue);
+            sound::play(
+                cue,
+                self.config.preferences.custom_sounds[cue as usize].clone(),
+            );
         }
     }
 
@@ -405,7 +411,7 @@ impl Worker {
                 Some(Job::Shutdown) => break,
                 Some(Job::Probe) => self.probe(),
                 Some(Job::Configure(config)) => {
-                    self.config = config;
+                    self.config = *config;
                     self.replay_blocked = false;
                 }
                 Some(Job::GameChanged) | None => {}
@@ -548,11 +554,11 @@ impl Worker {
             Action::Save => self.save(),
             Action::Open => {
                 self.emit(Event::OpenWindow);
-                Ok("Opening ClipForge".into())
+                Ok("Opening MangoClips".into())
             }
             Action::Quit => {
                 self.emit(Event::Quit);
-                Ok("Closing ClipForge".into())
+                Ok("Closing MangoClips".into())
             }
             Action::Status => Ok(format!(
                 "{} · Long recording: {}",
@@ -579,7 +585,20 @@ impl Worker {
                 }
                 return;
             }
-            if target == Some(capture.mode)
+            // Preserve a running buffer on preference edits. Switch profiles
+            // only when changing games and never interrupt long recordings.
+            let switch_profile = if capture.mode == CaptureMode::Replay
+                && capture.replay_game.as_deref() != self.game.as_ref().map(|g| g.id.as_str())
+            {
+                let wanted = self
+                    .config
+                    .replay_profile(self.game.as_ref().map(|g| g.id.as_str()));
+                let active = &capture.session.info.recording;
+                wanted.seconds != active.replay_seconds || wanted.fps != active.fps
+            } else {
+                false
+            };
+            if (target == Some(capture.mode) && !switch_profile)
                 || matches!(capture.phase, Phase::Stopping(_) | Phase::Finishing)
             {
                 return;
@@ -618,11 +637,19 @@ impl Worker {
             .as_ref()
             .ok_or("GPU Screen Recorder is not ready.")?;
         ipc::remove_stale_socket(&self.socket)?;
-        let session = Session::spawn(&self.config, caps, &self.paths, &self.socket, mode)?;
+        let replay_game = self.game.as_ref().map(|g| g.id.clone());
+        let mut settings = self.config.clone();
+        if mode == CaptureMode::Replay {
+            let profile = settings.replay_profile(replay_game.as_deref());
+            settings.recording.replay_seconds = profile.seconds;
+            settings.recording.fps = profile.fps;
+        }
+        let session = Session::spawn(&settings, caps, &self.paths, &self.socket, mode)?;
         let performance =
             performance::Performance::new(session.child.id(), caps.vendor == "nvidia");
         self.serial += 1;
         self.session = Some(Capture {
+            replay_game,
             session,
             mode,
             phase: Phase::Starting(Instant::now() + Duration::from_secs(90)),
@@ -655,9 +682,11 @@ impl Worker {
         let game = capture.long_game.clone();
         let data = self.paths.data.clone();
         let jobs = self.jobs.clone();
+        let events = self.events.clone();
+        let display = capture.session.info.source.clone();
         let notifications = self.config.preferences.notifications;
         thread::Builder::new()
-            .name("clipforge-long-save".into())
+            .name("mangoclips-long-save".into())
             .spawn(move || {
                 let result = ipc::stop_long(&socket, &output, Duration::from_secs(90));
                 if let (Ok(path), Some(game)) = (&result, &game)
@@ -667,7 +696,12 @@ impl Worker {
                 }
                 let _ = jobs.send(Job::LongFinished(serial, result.clone()));
                 if notifications && let Ok(path) = result {
-                    notify("Long recording saved", &path);
+                    let _ = events.unbounded_send(Event::Notice(crate::hud::Notice {
+                        path,
+                        game: game.map(|g| g.name),
+                        display,
+                        long: true,
+                    }));
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -707,6 +741,8 @@ impl Worker {
         let socket = self.socket.clone();
         let output = capture.session.info.output.clone();
         let jobs = self.jobs.clone();
+        let events = self.events.clone();
+        let display = capture.session.info.source.clone();
         let notifications = self.config.preferences.notifications;
         let game = self.game.clone();
         let data = self.paths.data.clone();
@@ -717,7 +753,7 @@ impl Worker {
             u64::from(capture.session.info.recording.replay_seconds),
         )?;
         thread::Builder::new()
-            .name("clipforge-save".into())
+            .name("mangoclips-save".into())
             .spawn(move || {
                 let result = ipc::save_replay(&socket, &output, seconds);
                 if let (Ok(path), Some(game)) = (&result, &game)
@@ -727,7 +763,12 @@ impl Worker {
                 }
                 let _ = jobs.send(Job::SaveFinished(result.clone()));
                 if notifications && let Ok(path) = result {
-                    notify("Clip saved", &path);
+                    let _ = events.unbounded_send(Event::Notice(crate::hud::Notice {
+                        path,
+                        game: game.map(|g| g.name),
+                        display,
+                        long: false,
+                    }));
                 }
             })
             .map_err(|error| format!("Cannot start replay save: {error}"))?;
@@ -784,7 +825,7 @@ impl Worker {
                     if cfg.system_audio || cfg.microphone {
                         let pid = capture.session.child.id();
                         let events = self.events.clone();
-                        let _=thread::Builder::new().name("clipforge-levels".into()).spawn(move||{
+                        let _=thread::Builder::new().name("mangoclips-levels".into()).spawn(move||{
                             if !audio::apply(pid,&cfg) && ((cfg.system_audio && cfg.system_volume!=100)||(cfg.microphone && cfg.mic_volume!=100)){
                                 let _=events.unbounded_send(Event::Error("Capture volume unavailable. Check pactl and PipeWire-Pulse. Device levels may be used.".into()));
                             }
@@ -840,55 +881,12 @@ impl Worker {
     }
 }
 
-fn notify(title: &str, path: &Path) {
-    let preview = tempfile::Builder::new().suffix(".png").tempfile().ok();
-    let icon = preview
-        .as_ref()
-        .filter(|file| {
-            Command::new("timeout")
-                .args([
-                    "2s", "ffmpeg", "-v", "error", "-nostdin", "-y", "-threads", "1", "-i",
-                ])
-                .arg(path)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-filter_threads",
-                    "1",
-                    "-vf",
-                    "scale=224:126:force_original_aspect_ratio=increase,crop=224:126",
-                    "-threads",
-                    "1",
-                ])
-                .arg(file.path())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-        .map_or(Path::new("clipforge"), |f| f.path());
-    if let Ok(mut child) = Command::new("notify-send")
-        .args([
-            "--app-name=ClipForge",
-            "--expire-time=3200",
-            "--hint=boolean:transient:true",
-            "--icon",
-        ])
-        .arg(icon)
-        .args([title, "Saved to your local library"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+#[cfg(test)]
+pub fn demo_devices() -> Detection {
+    Detection::Ready(backend::parse_info(
+        "test".into(),
+        "section=gpu_info\nvendor|nvidia\nsection=video_codecs\nh264\nsection=capture_options\nDP-1|1920x1080",
+    ))
 }
 
 #[cfg(test)]

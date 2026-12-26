@@ -1,4 +1,5 @@
 pub mod storage;
+pub mod transfer;
 use crate::{
     editor::EditSettings,
     games::{Game, GameStat},
@@ -57,13 +58,12 @@ fn db_query(db: &Path, sql: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS clips (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, duration REAL NOT NULL, favorite INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS clip_edits (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, settings TEXT NOT NULL); CREATE TABLE IF NOT EXISTS games (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, seconds INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS clip_games (path TEXT PRIMARY KEY, game_id TEXT NOT NULL); CREATE INDEX IF NOT EXISTS clip_games_id ON clip_games(game_id);";
+
 fn database(data: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(data).map_err(|e| e.to_string())?;
     let db = data.join("clips.sqlite3");
-    db_query(
-        &db,
-        "CREATE TABLE IF NOT EXISTS clips (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, duration REAL NOT NULL, favorite INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS clip_edits (path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, settings TEXT NOT NULL); CREATE TABLE IF NOT EXISTS games (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, seconds INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS clip_games (path TEXT PRIMARY KEY, game_id TEXT NOT NULL); CREATE INDEX IF NOT EXISTS clip_games_id ON clip_games(game_id);",
-    )?;
+    db_query(&db, SCHEMA)?;
     Ok(db)
 }
 
@@ -77,8 +77,9 @@ fn supported(path: &Path) -> bool {
         })
 }
 
-fn probe(path: &Path) -> f64 {
-    Command::new("ffprobe")
+pub(crate) fn probe(path: &Path) -> f64 {
+    Command::new("timeout")
+        .args(["-k", "1s", "5s", "ffprobe"])
         .args([
             "-v",
             "error",
@@ -111,8 +112,18 @@ fn thumbnail(path: &Path, cache: &Path, size: u64, modified: u64) -> Option<imag
     {
         return Some(image::Handle::from_rgba(THUMB_WIDTH, THUMB_HEIGHT, bytes));
     }
-    let output = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-threads", "1", "-i"])
+    let output = Command::new("timeout")
+        .args(["-k", "1s", "5s", "ffmpeg"])
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
         .arg(path)
         .args([
             "-frames:v",
@@ -121,6 +132,8 @@ fn thumbnail(path: &Path, cache: &Path, size: u64, modified: u64) -> Option<imag
             "scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2",
             "-pix_fmt",
             "rgba",
+            "-threads",
+            "1",
             "-f",
             "rawvideo",
             "pipe:1",
@@ -208,43 +221,41 @@ pub fn scan_folder(folder: &Path, data: &Path, recent: bool) -> Result<Vec<Clip>
             .join(",");
         format!("WHERE {column} IN ({paths})")
     };
-    let db = database(data)?;
-    let result = db_query(
-        &db,
-        &format!(
-            "SELECT clips.path,clips.size,clips.modified,clips.duration,clips.favorite,clip_edits.settings AS edits FROM clips LEFT JOIN clip_edits ON clips.path=clip_edits.path AND clips.size=clip_edits.size AND clips.modified=clip_edits.modified {};",
-            filter("clips.path")
-        ),
-    )?;
-    let rows: Vec<Row> = if result.trim().is_empty() {
-        vec![]
-    } else {
-        serde_json::from_str(&result).map_err(|e| e.to_string())?
-    };
-    let rows: std::collections::HashMap<_, _> =
-        rows.into_iter().map(|r| (r.path.clone(), r)).collect();
-    let game_json = db_query(
-        &db,
-        &format!(
-            "SELECT clip_games.path,games.id,games.name,games.platform FROM clip_games JOIN games ON games.id=clip_games.game_id {};",
-            filter("clip_games.path")
-        ),
-    )?;
+    // One SQLite process and one consistent snapshot. Empty SELECTs emit no
+    // JSON in the CLI, so classify rows by their columns instead of array order.
+    fs::create_dir_all(data).map_err(|e| e.to_string())?;
+    let db = data.join("clips.sqlite3");
+    let result=db_query(&db,&format!("{SCHEMA}
+        BEGIN;
+        SELECT clips.path,clips.size,clips.modified,clips.duration,clips.favorite,clip_edits.settings AS edits
+        FROM clips LEFT JOIN clip_edits USING(path,size,modified) {};
+        SELECT clip_games.path,games.id,games.name,games.platform
+        FROM clip_games JOIN games ON games.id=clip_games.game_id {};
+        COMMIT;",filter("clips.path"),filter("clip_games.path")))?;
     #[derive(Deserialize)]
-    struct ClipGame {
-        path: String,
-        #[serde(flatten)]
-        game: Game,
+    #[serde(untagged)]
+    enum Entry {
+        Clip(Row),
+        Assignment {
+            path: String,
+            #[serde(flatten)]
+            game: Game,
+        },
     }
-    let game_rows: Vec<ClipGame> = if game_json.trim().is_empty() {
-        vec![]
-    } else {
-        serde_json::from_str(&game_json).map_err(|e| e.to_string())?
-    };
-    let game_rows: std::collections::HashMap<_, _> = game_rows
-        .into_iter()
-        .map(|row| (row.path, row.game))
-        .collect();
+    let mut rows = std::collections::HashMap::new();
+    let mut game_rows = std::collections::HashMap::new();
+    for batch in serde_json::Deserializer::from_str(&result).into_iter::<Vec<Entry>>() {
+        for entry in batch.map_err(|e| e.to_string())? {
+            match entry {
+                Entry::Clip(mut row) => {
+                    rows.insert(std::mem::take(&mut row.path), row);
+                }
+                Entry::Assignment { path, game } => {
+                    game_rows.insert(path, game);
+                }
+            }
+        }
+    }
     for (modified, path, size) in files {
         let key = path.to_string_lossy();
         let existing = rows.get(key.as_ref());
@@ -261,7 +272,7 @@ pub fn scan_folder(folder: &Path, data: &Path, recent: bool) -> Result<Vec<Clip>
         if duration == 0.0 {
             continue;
         }
-        let game = game_rows.get(key.as_ref()).cloned();
+        let game = game_rows.remove(key.as_ref());
         clips.push(Clip {
             name: path
                 .file_stem()
@@ -381,16 +392,7 @@ pub fn save_edits(data: &Path, path: &Path, settings: &EditSettings) -> Result<(
 }
 
 pub fn favorite(data: &Path, path: &Path, value: bool) -> Result<(), String> {
-    let db = database(data)?;
-    db_query(
-        &db,
-        &format!(
-            "UPDATE clips SET favorite={} WHERE path={};",
-            u8::from(value),
-            sql_text(&path.to_string_lossy())
-        ),
-    )?;
-    Ok(())
+    favorites(data, &[path.to_owned()], value)
 }
 
 pub fn rename(data: &Path, path: &Path, name: &str) -> Result<(), String> {
@@ -439,25 +441,28 @@ pub fn import(folder: &Path) -> Result<(), String> {
     let Some(path) = crate::desktop::pick("Import a video", None, true)? else {
         return Ok(());
     };
-    if !supported(&path) || !path.is_file() {
-        return Err("Choose a supported video file.".into());
-    }
-    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let name = path.file_name().ok_or("Invalid video name")?;
-    let dest = folder.join(name);
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest)
-        .map_err(|e| e.to_string())?;
-    if let Err(e) =
-        fs::File::open(&path).and_then(|mut source| std::io::copy(&mut source, &mut output))
-    {
-        let _ = fs::remove_file(dest);
-        return Err(e.to_string());
+    transfer::import_file(folder, &path)
+}
+
+pub fn favorites(data: &Path, paths: &[PathBuf], value: bool) -> Result<(), String> {
+    let db = database(data)?;
+    for group in paths.chunks(24) {
+        let names = group
+            .iter()
+            .map(|p| sql_text(&p.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(",");
+        db_query(
+            &db,
+            &format!(
+                "UPDATE clips SET favorite={} WHERE path IN ({names});",
+                u8::from(value)
+            ),
+        )?;
     }
     Ok(())
 }
+
 pub fn date_label(timestamp: u64) -> String {
     let time = timestamp as libc::time_t;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
@@ -508,6 +513,13 @@ mod tests {
             .expect("FFmpeg");
         assert!(status.success());
         let original = fs::read(&source).expect("source");
+        let copy_dir = temp.path().join("imported");
+        transfer::import_file(&copy_dir, &source).unwrap();
+        assert_eq!(
+            fs::read(copy_dir.join(source.file_name().unwrap())).unwrap(),
+            original
+        );
+        assert!(transfer::import_file(&copy_dir, &source).is_err());
         let game = Game {
             id: "steam:123".into(),
             name: "Game's title".into(),
@@ -571,6 +583,12 @@ mod tests {
             [105, 104, 103]
         );
         assert!(home.iter().all(|c| c.favorite));
+        favorites(&data, &[home[0].path.clone(), home[2].path.clone()], false).unwrap();
+        let reread = scan_folder(temp.path(), &data, true).unwrap();
+        assert_eq!(
+            reread.iter().map(|clip| clip.favorite).collect::<Vec<_>>(),
+            [false, true, false]
+        );
         assert_eq!(scan(temp.path(), &data).unwrap().len(), 6);
     }
 

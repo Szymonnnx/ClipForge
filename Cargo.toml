@@ -1,6 +1,6 @@
 [package]
-name = "clipforge"
-version = "0.2.1"
+name = "mangoclips"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Native Linux gaming clip recorder"
@@ -8,9 +8,14 @@ license = "MIT"
 publish = false
 
 [dependencies]
+bytes = "1"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+png = "0.17"
+semver = "1"
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "wayland", "x11", "svg", "image-without-codecs", "crisp", "advanced"] }
 libc = "0.2"
-x11rb = { version = "0.13.2", features = ["randr"] }
+x11rb = { version = "0.13.2", features = ["randr", "shape"] }
 libloading = "0.8.9"
 base64 = "0.22.1"
 serde = { version = "1.0", features = ["derive"] }

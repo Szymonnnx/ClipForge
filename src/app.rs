@@ -1,6 +1,7 @@
 use crate::config::{Config, Paths};
 use crate::message::{Message, Page};
 use crate::recorder::{Action, Detection, Event, LongState, Recorder, ReplayState};
+use crate::voice::{self, Mode as VoiceMode};
 use crate::{desktop, discord, editor, games, hotkeys, library, player, ui};
 use iced::futures::{StreamExt, stream};
 use iced::{Element, Task};
@@ -11,7 +12,19 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+use crate::updates::{self, State as UpdateState};
 pub struct App {
+    pub voice: voice::State,
+    focused: bool,
+    pub testing_overlay: bool,
+    pub overlay_result: Option<Result<String, String>>,
+    pub marked: std::collections::BTreeSet<PathBuf>,
+    pub transfer_notice: Option<String>,
+    drops: std::collections::VecDeque<(PathBuf, PathBuf)>,
+    drop_failures: usize,
+    pub diagnostics: Option<String>,
+    pub profile_game: Option<String>,
+    pub updates: UpdateState,
     pub setup: bool,
     pub usage: Option<Result<u64, String>>,
     pub presentation: crate::presentation::Presentation,
@@ -72,7 +85,7 @@ pub struct App {
     pub player_volume: u8,
     player: Option<player::Player>,
     player_generation: u64,
-    editor_generation: u64,
+    editor_generation: Arc<AtomicU64>,
     library_generation: u64,
     portal: Option<hotkeys::GlobalShortcuts>,
     portal_generation: u64,
@@ -144,7 +157,12 @@ impl App {
         self.game_monitor = game_monitor;
         let global = self.start_global_shortcuts();
         let tray = self.configure_tray();
-        Task::batch([task, global, game_task, tray])
+        let check = if self.applied.preferences.check_updates && updates::due(&self.paths.cache) {
+            self.update(Message::CheckUpdates)
+        } else {
+            Task::none()
+        };
+        Task::batch([task, global, game_task, tray, check])
     }
 
     fn initial(paths: Paths, saved: Option<Config>, feedback: Option<(String, bool)>) -> Self {
@@ -153,6 +171,17 @@ impl App {
         let discord_profile = discord::load(&paths.data);
         let discord_presence = discord::presence_enabled(&paths.data);
         Self {
+            voice: voice::State::default(),
+            focused: false,
+            testing_overlay: false,
+            overlay_result: None,
+            marked: Default::default(),
+            transfer_notice: None,
+            drops: Default::default(),
+            drop_failures: 0,
+            diagnostics: None,
+            profile_game: None,
+            updates: UpdateState::Idle,
             setup: saved.is_none(),
             usage: None,
             presentation: Default::default(),
@@ -213,7 +242,7 @@ impl App {
             player_volume: 100,
             player: None,
             player_generation: 0,
-            editor_generation: 0,
+            editor_generation: Arc::default(),
             library_generation: 0,
             portal: None,
             portal_generation: 0,
@@ -287,21 +316,38 @@ impl App {
     }
 
     fn recorder_event(&mut self, event: Event) {
-        if self.visible()
-            && self.applied.preferences.notifications
-            && let Event::Saved(Ok(path)) | Event::LongSaved(Ok(path)) = &event
-        {
-            self.presentation.toast = Some((
-                std::time::Instant::now(),
-                path.clone(),
-                matches!(&event, Event::LongSaved(_)),
-            ));
-        }
         match event {
+            Event::Notice(notice) => {
+                if !self.applied.preferences.notifications {
+                    return;
+                }
+                if self.visible() && self.focused {
+                    self.presentation.toast =
+                        Some((std::time::Instant::now(), notice.path, notice.long));
+                } else {
+                    let opts =
+                        crate::hud::Options::new(&self.applied.preferences, &self.paths.cache);
+                    crate::hud::launch(opts, notice);
+                }
+            }
             Event::Detection(detection) => self.detection = detection,
             Event::State(state) => {
                 if matches!(state, ReplayState::Starting(_) | ReplayState::Running(_)) {
                     self.replay_notice = None;
+                }
+                let prefs = &self.applied.preferences;
+                if let ReplayState::Running(info) = &state
+                    && !matches!(self.replay, ReplayState::Running(_))
+                    && prefs.notifications
+                    && prefs.replay_alerts
+                    && let Some(game) = self.games.primary()
+                {
+                    crate::hud::status(
+                        crate::hud::Options::new(prefs, &self.paths.cache),
+                        "Instant Replay ready",
+                        format!("{} · {}", prefs.save_hotkey, game.name),
+                        info.source.clone(),
+                    );
                 }
                 self.replay = state;
             }
@@ -364,9 +410,12 @@ impl App {
             return Task::none();
         };
         let id = game.id.clone();
-        Task::perform(async move { games::artwork(&game) }, move |image| {
-            Message::GameArtwork(id, image)
-        })
+        let cache = self.paths.cache.clone();
+        let online = self.applied.preferences.steam_art;
+        Task::perform(
+            async move { games::artwork(&game, &cache, online) },
+            move |image| Message::GameArtwork(id, image),
+        )
     }
 
     fn storage(&mut self) -> Task<Message> {
@@ -378,6 +427,17 @@ impl App {
         })
     }
 
+    fn resume_scans(&mut self) -> Task<Message> {
+        if self.presentation.deferred
+            && self.focused
+            && (!self.lean() || self.page == Page::Library)
+        {
+            self.refresh_library()
+        } else {
+            Task::none()
+        }
+    }
+
     fn refresh_library(&mut self) -> Task<Message> {
         if self.presentation.compact
             || self.window.is_none()
@@ -385,6 +445,7 @@ impl App {
         {
             return Task::none();
         }
+        self.presentation.deferred = false;
         self.library_generation += 1;
         let generation = self.library_generation;
         let recent = self.page == Page::Home;
@@ -442,6 +503,17 @@ impl App {
                         .is_some_and(|game| game.name.to_lowercase().contains(&search)))
         }));
         match self.library_sort.as_str() {
+            "By game" => self
+                .clip_order
+                .sort_by_key(|&i| clips[i].game.as_ref().map(|g| (&g.name, &g.id))),
+            "By day" => self.clip_order.sort_by_cached_key(|&i| {
+                std::cmp::Reverse(
+                    library::date_label(clips[i].modified)
+                        .chars()
+                        .take(10)
+                        .collect::<String>(),
+                )
+            }),
             "Name" => self.clip_order.sort_by_key(|&i| &clips[i].name),
             "Largest" => self
                 .clip_order
@@ -470,6 +542,10 @@ impl App {
                     }
                 }
             }
+        }
+        if !self.marked.is_empty() {
+            let valid: std::collections::HashSet<_> = clips.iter().map(|c| &c.path).collect();
+            self.marked.retain(|p| valid.contains(p));
         }
         self.clips = clips;
     }
@@ -556,8 +632,8 @@ impl App {
 
     fn close_player(&mut self) {
         self.player_generation += 1;
-        self.player.take();
         self.player_frame = None;
+        self.player.take();
         self.playing = false;
     }
 
@@ -566,6 +642,16 @@ impl App {
         let generation = self.player_generation;
         match player::Player::open(path, position, self.player_volume) {
             Ok((player, events)) => {
+                if self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.framing == editor::Framing::Portrait)
+                {
+                    player.control(player::Control::Portrait(true));
+                }
+                if let Some(levels) = self.editor.as_ref().and_then(|e| e.mix) {
+                    player.control(player::Control::Mix(Some(levels)));
+                }
                 self.player = Some(player);
                 self.playing = true;
                 Task::run(
@@ -590,14 +676,43 @@ impl App {
             return Task::none();
         }
         editor.filmstrip = editor::filmstrip::Filmstrip::Loading;
-        let generation = self.editor_generation;
+        let current = self.editor_generation.clone();
+        let generation = current.load(Ordering::Acquire);
         let path = editor.source.clone();
-        let duration = editor.duration;
+        let offset = editor.offset;
+        let duration = editor.span();
+        let strip = editor.strip_id.clone();
+        let id = strip.load(Ordering::Acquire);
+        let audio = if !editor.analyzing && editor.audio.is_none() {
+            editor.analyzing = true;
+            let file = path.clone();
+            let cache = self.paths.cache.clone();
+            let ticket = current.clone();
+            let full = editor.duration;
+            Task::perform(
+                async move {
+                    editor::audio::analyze(&file, &cache, full, || {
+                        ticket.load(Ordering::Acquire) == generation
+                    })
+                },
+                move |a| Message::AudioAnalyzed(generation, a),
+            )
+        } else {
+            Task::none()
+        };
         let cache = self.paths.cache.clone();
-        Task::perform(
-            async move { editor::filmstrip::load(&path, &cache, duration) },
-            move |result| Message::FilmstripLoaded(generation, result),
-        )
+        Task::batch([
+            audio,
+            Task::perform(
+                async move {
+                    editor::filmstrip::load_range(&path, &cache, offset, duration, || {
+                        current.load(Ordering::Acquire) == generation
+                            && strip.load(Ordering::Acquire) == id
+                    })
+                },
+                move |result| Message::FilmstripLoaded(generation, id, result),
+            ),
+        ])
     }
 
     fn close_editor(&mut self) -> Task<Message> {
@@ -608,7 +723,7 @@ impl App {
             return Task::none();
         }
         self.editor = None;
-        self.editor_generation += 1;
+        self.editor_generation.fetch_add(1, Ordering::AcqRel);
         self.close_player();
         self.library_error = None;
         self.refresh_thumbnails()
@@ -670,7 +785,7 @@ impl App {
             position: iced::window::Position::Centered,
             exit_on_close_request: false,
             icon: iced::window::icon::from_rgba(
-                include_bytes!("../assets/clipforge-icon.rgba").to_vec(),
+                include_bytes!("../assets/mangoclips-icon.rgba").to_vec(),
                 64,
                 64,
             )
@@ -678,6 +793,7 @@ impl App {
             ..Default::default()
         };
         let (id, task) = iced::window::open(settings);
+        self.presentation.entered = Some(std::time::Instant::now());
         self.window = Some(id);
         task.map(Message::WindowOpened)
     }
@@ -704,8 +820,364 @@ impl App {
         }
     }
 
+    fn import_next(&self) -> Task<Message> {
+        let Some((folder, path)) = self.drops.front().cloned() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { library::transfer::import_file(&folder, &path) },
+            Message::DropFinished,
+        )
+    }
+
+    fn voice_allowed(&self) -> bool {
+        !self.setup
+            // Manual training/testing must never save a clip while the form is open.
+            && !(self.focused && self.page == Page::Settings && !self.presentation.compact)
+            && self.applied.preferences.voice_enabled
+            && self.draft.preferences.voice_enabled
+            && self.applied.preferences.auto_replay
+            && self.games.primary().is_some()
+            && matches!(self.replay, ReplayState::Running(_))
+    }
+
+    fn sync_voice(&mut self) -> Option<Task<Message>> {
+        if self.voice.manual() {
+            if self.page == Page::Settings && self.visible() && !self.presentation.compact {
+                return None;
+            }
+            self.voice.stop();
+            self.voice.status = None;
+        }
+        if !self.voice_allowed() {
+            if self.voice.mode() == Some(VoiceMode::Game) {
+                self.voice.stop();
+                self.voice.status = None;
+            }
+        } else if self.voice.mode().is_none()
+            && !self.voice.failed
+            && self.draft.preferences.voice_profile == self.applied.preferences.voice_profile
+            && voice::valid(&self.applied.preferences.voice_profile)
+        {
+            return Some(self.voice.start(
+                VoiceMode::Game,
+                &self.applied.recording.input_device,
+                &self.applied.preferences.voice_profile,
+                self.applied.preferences.sensitivity,
+            ));
+        }
+        None
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        if let Some(voice) = self.sync_voice() {
+            Task::batch([task, voice])
+        } else {
+            task
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        if let Some(ed) = self.editor.as_mut() {
+            use editor::Change;
+            let change = match &message {
+                Message::EditorStart(_) => Some(Change::TrimStart),
+                Message::EditorEnd(_) => Some(Change::TrimEnd),
+                Message::ExportName(_) => Some(Change::Name),
+                Message::PlayerControl(player::Control::Volume(_)) => Some(Change::Volume),
+                Message::TrackVolume(i, _) => Some(Change::Track(*i)),
+                Message::ExportMode(_)
+                | Message::ExportQuality(_)
+                | Message::Framing(_)
+                | Message::Mix(_)
+                | Message::ResetTrim => Some(Change::Single),
+                _ => None,
+            };
+            if let Some(change) = change {
+                ed.checkpoint(change, self.player_volume);
+            }
+        }
         match message {
+            Message::Sensitivity(value) => self.draft.preferences.sensitivity = value,
+            Message::VoiceEnabled(value) => {
+                self.draft.preferences.voice_enabled =
+                    value && voice::valid(&self.draft.preferences.voice_profile);
+                self.voice.failed = false;
+                self.voice.status = None;
+            }
+            Message::VoiceTrain | Message::VoiceTest => {
+                if self.page == Page::Settings
+                    && !self.saving
+                    && !self.setup
+                    && self.visible()
+                    && !self.presentation.compact
+                {
+                    let mode = if matches!(message, Message::VoiceTrain) {
+                        VoiceMode::Train
+                    } else {
+                        VoiceMode::Test
+                    };
+                    let profile = &self.draft.preferences.voice_profile;
+                    if mode == VoiceMode::Train || voice::valid(profile) {
+                        return self.voice.start(
+                            mode,
+                            &self.draft.recording.input_device,
+                            profile,
+                            self.draft.preferences.sensitivity,
+                        );
+                    }
+                }
+            }
+            Message::VoiceCancel | Message::VoiceForget => {
+                self.voice.stop();
+                self.voice.failed = false;
+                self.voice.status = None;
+                if matches!(message, Message::VoiceForget) {
+                    self.draft.preferences.voice_profile.clear();
+                    self.draft.preferences.voice_enabled = false;
+                    self.voice.status = Some("Save changes to remove your voice profile.".into());
+                }
+            }
+            Message::VoiceEvent(id, event) => {
+                if !self.voice.accepts(id) {
+                    return Task::none();
+                }
+                use voice::Event as V;
+                match event {
+                    V::Level(level) => {
+                        self.voice.levels.rotate_left(1);
+                        self.voice.levels[31] = level;
+                    }
+                    V::Ready => {
+                        self.voice.ready = true;
+                        self.voice.status = Some(
+                            match self.voice.mode() {
+                                Some(VoiceMode::Game) => "Listening during Instant Replay",
+                                Some(VoiceMode::Test) => {
+                                    "Say “Mango, clip that” now. No clip will be saved."
+                                }
+                                _ => "Take 1 of 3 · Say “Mango, clip that” now.",
+                            }
+                            .into(),
+                        );
+                    }
+                    V::Sample(n) => {
+                        self.voice.status = Some(format!("Take {} of 3 · Say it again.", n + 1))
+                    }
+                    V::Trained(profile) => {
+                        self.voice.stop();
+                        self.draft.preferences.voice_profile = profile;
+                        self.draft.preferences.voice_enabled = false;
+                        self.voice.status = Some(
+                            "Profile ready. Test it, then enable voice control and save.".into(),
+                        );
+                    }
+                    V::Tested(ok) => {
+                        self.voice.stop();
+                        self.voice.status = Some(
+                            if ok {
+                                "Command recognized. No clip saved."
+                            } else {
+                                "No match. Try again or retrain in a quiet room."
+                            }
+                            .into(),
+                        );
+                    }
+                    V::Trigger
+                        if self.voice.mode() == Some(VoiceMode::Game)
+                            && self.voice_allowed()
+                            && self.can_save_replay() =>
+                    {
+                        self.action(Action::Save)
+                    }
+                    V::Trigger => {}
+                    V::Failed(error) => {
+                        let game = self.voice.mode() == Some(VoiceMode::Game);
+                        self.voice.stop();
+                        self.voice.failed = game;
+                        self.voice.status = Some(error);
+                    }
+                }
+            }
+            Message::Focused(value) => {
+                if !value && self.voice.manual() {
+                    self.voice.stop();
+                    self.voice.status = None;
+                }
+                self.focused = value;
+                if value {
+                    return self.resume_scans();
+                }
+                self.presentation.clear();
+                self.presentation.toast = None;
+                self.presentation.entered = None;
+            }
+            Message::Overlay(position) => {
+                self.draft.preferences.overlay = position;
+                self.overlay_result = None;
+            }
+            Message::GameAlerts(on) => self.draft.preferences.game_alerts = on,
+            Message::ReplayAlerts(on) => self.draft.preferences.replay_alerts = on,
+            Message::OverlaySize(value) => self.draft.preferences.overlay_size = value,
+            Message::OverlayTime(value) => self.draft.preferences.overlay_time = value,
+            Message::PickSound(cue) => {
+                return Task::perform(
+                    async move {
+                        let path = crate::desktop::pick("Choose a short PCM WAV", None, false)?;
+                        if let Some(path) = &path {
+                            crate::recorder::sound::load(path)?;
+                        }
+                        Ok(path)
+                    },
+                    move |result| Message::SoundPicked(cue, result),
+                );
+            }
+            Message::SoundPicked(cue, result) => match result {
+                Ok(Some(path)) => self.draft.preferences.custom_sounds[cue as usize] = Some(path),
+                Ok(None) => {}
+                Err(error) => self.feedback = Some((error, true)),
+            },
+            Message::ResetSound(cue) => self.draft.preferences.custom_sounds[cue as usize] = None,
+            Message::PreviewSound(cue) => crate::recorder::sound::play(
+                cue,
+                self.draft.preferences.custom_sounds[cue as usize].clone(),
+            ),
+            Message::TestOverlay => {
+                if !self.testing_overlay {
+                    self.testing_overlay = true;
+                    let selected = &self.draft.recording.source;
+                    let display = match &self.detection {
+                        Detection::Ready(info) => info.source(selected).map(|s| s.name.clone()),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| selected.clone());
+                    self.overlay_result = None;
+                    let options =
+                        crate::hud::Options::new(&self.draft.preferences, &self.paths.cache);
+                    return Task::perform(
+                        async move { crate::hud::preview(options, display) },
+                        Message::OverlayResult,
+                    );
+                }
+            }
+            Message::OverlayResult(result) => {
+                self.testing_overlay = false;
+                self.overlay_result = Some(result);
+            }
+
+            Message::Diagnostics(report) => self.diagnostics = report,
+            Message::Dropped(path) => {
+                if !self.setup
+                    && self.editor.is_none()
+                    && !self.presentation.compact
+                    && self.page == Page::Library
+                {
+                    self.drops
+                        .push_back((self.applied.clips_directory.clone().into(), path));
+                    if self.drops.len() == 1 {
+                        self.drop_failures = 0;
+                        self.transfer_notice = Some("Importing videos…".into());
+                        return self.import_next();
+                    }
+                }
+            }
+            Message::DropFinished(result) => {
+                self.drops.pop_front();
+                if let Err(error) = result {
+                    self.drop_failures += 1;
+                    self.transfer_notice =
+                        Some(format!("{} skipped · {error}", self.drop_failures));
+                }
+                if !self.drops.is_empty() {
+                    return self.import_next();
+                }
+                if self.drop_failures == 0 {
+                    self.transfer_notice = Some("Import complete.".into());
+                }
+                return self.refresh_library();
+            }
+            Message::Mark(path) => {
+                self.transfer_notice = None;
+                if !self.marked.remove(&path) {
+                    self.marked.insert(path);
+                }
+            }
+            Message::SelectPage => {
+                self.marked.extend(
+                    self.visible_indices
+                        .iter()
+                        .map(|&i| self.clips[i].path.clone()),
+                );
+            }
+            Message::ClearMarks => self.marked.clear(),
+            Message::MarkFavorites(value) => {
+                let data = self.paths.data.clone();
+                let paths = self.marked.iter().cloned().collect::<Vec<_>>();
+                self.marked.clear();
+                return Task::perform(
+                    async move { library::favorites(&data, &paths, value) },
+                    Message::LibraryChanged,
+                );
+            }
+            Message::CopyFiles(single) => {
+                let paths =
+                    single.map_or_else(|| self.marked.iter().cloned().collect(), |p| vec![p]);
+                self.transfer_notice = Some("Copying…".into());
+                return Task::perform(
+                    async move { library::transfer::copy(paths) },
+                    Message::Copied,
+                );
+            }
+            Message::Copied(result) => match result {
+                Ok(Some(paths)) => {
+                    self.transfer_notice =
+                        Some("Paths copied. File copy needs wl-copy or xclip.".into());
+                    return iced::clipboard::write(paths);
+                }
+                Ok(None) => self.transfer_notice = Some("Copied to clipboard.".into()),
+                Err(e) => self.transfer_notice = Some(e),
+            },
+
+            Message::SteamArt(value) => self.draft.preferences.steam_art = value,
+            Message::EditProfile(id) => {
+                if self.page != Page::Games {
+                    self.profile_game = Some(id);
+                    return self.update(Message::Navigate(Page::Games));
+                }
+                self.profile_game = (self.profile_game.as_ref() != Some(&id)).then_some(id);
+            }
+            Message::SetProfile(id, profile) => {
+                if let Some(value) = profile {
+                    self.draft.preferences.profiles.insert(id, value);
+                } else {
+                    self.draft.preferences.profiles.remove(&id);
+                }
+            }
+            Message::AutoUpdates(value) => self.draft.preferences.check_updates = value,
+            Message::CheckUpdates => {
+                if !matches!(
+                    self.updates,
+                    UpdateState::Checking | UpdateState::Installing | UpdateState::Installed
+                ) {
+                    self.updates = UpdateState::Checking;
+                    let cache = self.paths.cache.clone();
+                    return Task::perform(
+                        async move { updates::check(&cache) },
+                        Message::UpdateResult,
+                    );
+                }
+            }
+            Message::ApplyUpdate => {
+                if let UpdateState::Available(update) = &self.updates {
+                    let update = update.clone();
+                    self.updates = UpdateState::Installing;
+                    return Task::perform(async move { update.apply() }, Message::UpdateResult);
+                }
+            }
+            Message::UpdateResult(result) => {
+                self.updates = result.unwrap_or_else(UpdateState::Failed)
+            }
             Message::Quota(value) => {
                 self.draft.preferences.storage_gb = value;
                 if value == 0 {
@@ -738,6 +1210,7 @@ impl App {
                     return self.storage();
                 }
             }
+            Message::ReduceMotion(value) => self.draft.preferences.reduce_motion = value,
             Message::GamingMode(value) => self.draft.preferences.gaming_mode = value,
             Message::HoverEnabled(value) => self.draft.preferences.hover_enabled = value,
             Message::Compact => {
@@ -781,9 +1254,21 @@ impl App {
                     ]);
                 }
             }
+            Message::Scrolled => {
+                self.presentation.scrolled = Some(std::time::Instant::now());
+                if self.presentation.hover.is_some() {
+                    self.presentation.clear();
+                }
+            }
             Message::Hover(path, enter) => {
                 if enter
+                    && self.focused
+                    && self
+                        .presentation
+                        .scrolled
+                        .is_none_or(|t| t.elapsed().as_millis() > 130)
                     && self.applied.preferences.hover_enabled
+                    && !self.applied.preferences.reduce_motion
                     && !self.lean()
                     && self.editor.is_none()
                 {
@@ -809,15 +1294,20 @@ impl App {
             }
             Message::Pulse => {
                 let state = &mut self.presentation;
-                if state
-                    .toast
-                    .as_ref()
-                    .is_some_and(|(t, _, _)| t.elapsed().as_secs() >= 3)
-                {
+                if state.toast.as_ref().is_some_and(|(t, _, _)| {
+                    t.elapsed().as_millis()
+                        >= u128::from(self.applied.preferences.overlay_time.ms())
+                }) {
                     state.toast = None;
                 }
                 if !state.frames.is_empty() {
-                    state.frame = (state.frame + 1) % state.frames.len();
+                    if state
+                        .last_frame
+                        .is_none_or(|t| t.elapsed().as_millis() >= 170)
+                    {
+                        state.last_frame = Some(std::time::Instant::now());
+                        state.frame = (state.frame + 1) % state.frames.len();
+                    }
                 } else if let Some((path, start)) = &state.hover
                     && !state.requested
                     && start.elapsed().as_millis() >= 360
@@ -863,6 +1353,7 @@ impl App {
                     if self.applied.preferences.background
                         || self.applied.preferences.minimize_to_tray
                     {
+                        self.focused = false;
                         self.window = None;
                         self.game_art = None;
                         self.presentation.toast = None;
@@ -871,15 +1362,21 @@ impl App {
                         self.discord_cancel.store(true, Ordering::Release);
                         self.close_player();
                         self.editor = None;
-                        self.editor_generation += 1;
+                        self.editor_generation.fetch_add(1, Ordering::AcqRel);
                         self.release_thumbnails();
                         self.library_generation += 1;
                         self.library_loading = false;
+                        self.marked.clear();
                         self.clips = Vec::new();
                         self.clip_order = Vec::new();
                         self.game_filters.truncate(2);
                         self.page = Page::Home;
-                        return iced::window::close(id);
+                        // Let Iced drop the window surfaces before returning cached
+                        // allocator pages to Linux on a task worker.
+                        return iced::window::close(id).chain(
+                            Task::perform(async { crate::release_unused_pages() }, |()| ())
+                                .discard(),
+                        );
                     }
                     return iced::exit();
                 }
@@ -894,16 +1391,21 @@ impl App {
             Message::Tray(_, _) => {}
             Message::Navigate(page) => {
                 if self.page != page {
+                    self.presentation.scrolled = None;
+                    self.presentation.entered = Some(std::time::Instant::now());
                     self.library_error = None;
                     self.library_generation += 1;
                     self.library_loading = false;
                     self.release_thumbnails();
+                    self.marked.clear();
+                    self.transfer_notice = None;
                     self.clips.clear();
                     self.clip_order.clear();
                     self.selected_clip = None;
                     self.confirm_delete = false;
                     self.close_player();
                     self.editor = None;
+                    self.editor_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 self.page = page;
                 let scroll = iced::widget::operation::snap_to(
@@ -911,7 +1413,15 @@ impl App {
                     iced::widget::operation::RelativeOffset::START,
                 );
                 if page == Page::Settings {
-                    return Task::batch([scroll, self.storage()]);
+                    let cache = self.paths.cache.clone();
+                    return Task::batch([
+                        scroll,
+                        self.storage(),
+                        Task::perform(
+                            async move { crate::recorder::last_report(&cache) },
+                            Message::Diagnostics,
+                        ),
+                    ]);
                 }
                 return if matches!(page, Page::Home | Page::Library) {
                     Task::batch([scroll, self.refresh_library()])
@@ -939,6 +1449,9 @@ impl App {
                 }
                 let saved = matches!(&event, Event::Saved(Ok(_)) | Event::LongSaved(Ok(_)));
                 self.recorder_event(event);
+                if !saved && self.presentation.deferred {
+                    return self.resume_scans();
+                }
                 if saved && let Some(monitor) = &self.game_monitor {
                     monitor.refresh();
                 }
@@ -957,6 +1470,10 @@ impl App {
                         async move { library::storage::saved(&data, &path, limit) },
                         Message::Retention,
                     );
+                    if !self.focused || (self.lean() && self.page == Page::Home) {
+                        self.presentation.deferred = true;
+                        return retention;
+                    }
                     return Task::batch([retention, self.refresh_library()]);
                 }
             }
@@ -996,7 +1513,7 @@ impl App {
                 if !self.discord_connecting && !self.discord_saving {
                     self.discord_connecting = true;
                     self.discord_notice =
-                        Some(("Authorize ClipForge in your browser.".into(), false));
+                        Some(("Authorize MangoClips in your browser.".into(), false));
                     self.discord_cancel.store(false, Ordering::Release);
                     let cancel = self.discord_cancel.clone();
                     let data = self.paths.data.clone();
@@ -1073,6 +1590,11 @@ impl App {
                     != snapshot.primary().map(|game| &game.id);
                 let stats_changed = !Arc::ptr_eq(&self.games.stats, &snapshot.stats);
                 self.games = snapshot;
+                if changed && !self.voice.manual() {
+                    self.voice.stop();
+                    self.voice.failed = false;
+                    self.voice.status = None;
+                }
                 if changed && self.lean() {
                     self.presentation.clear();
                 }
@@ -1080,12 +1602,34 @@ impl App {
                     self.update_filters();
                 }
                 if changed {
+                    self.presentation.entered =
+                        (self.focused && self.page == Page::Home).then(std::time::Instant::now);
                     if let Some(controller) = &self.controller {
+                        let prefs = &self.applied.preferences;
+                        if prefs.notifications
+                            && prefs.game_alerts
+                            && let Some(game) = self.games.primary()
+                        {
+                            let selected = &self.applied.recording.source;
+                            let display = match &self.detection {
+                                Detection::Ready(info) => {
+                                    info.source(selected).map(|s| s.name.clone())
+                                }
+                                _ => None,
+                            }
+                            .unwrap_or_else(|| selected.clone());
+                            crate::hud::status(
+                                crate::hud::Options::new(prefs, &self.paths.cache),
+                                "Game detected",
+                                game.name.clone(),
+                                display,
+                            );
+                        }
                         controller.game_changed();
                     }
                     self.game_art = None;
                     if self.visible() && !self.presentation.compact {
-                        return self.load_art();
+                        return Task::batch([self.load_art(), self.resume_scans()]);
                     }
                 }
             }
@@ -1130,6 +1674,7 @@ impl App {
                 }
             }
             Message::GameFilter(value) => {
+                self.marked.clear();
                 self.game_filter = value;
                 self.library_page = 0;
                 if self.page != Page::Library {
@@ -1175,6 +1720,7 @@ impl App {
                 }
             }
             Message::LibrarySearch(value) => {
+                self.marked.clear();
                 self.library_search = value;
                 self.library_page = 0;
                 return self.refresh_thumbnails();
@@ -1185,6 +1731,7 @@ impl App {
                 return self.refresh_thumbnails();
             }
             Message::FavoritesOnly(value) => {
+                self.marked.clear();
                 self.favorites_only = value;
                 self.library_page = 0;
                 return self.refresh_thumbnails();
@@ -1201,6 +1748,7 @@ impl App {
                 self.confirm_delete = false;
             }
             Message::PlayClip(path) => {
+                self.presentation.toast = None;
                 let clip = self.clips.iter().find(|clip| clip.path == path);
                 let mut editor =
                     editor::Editor::new(path.clone(), clip.map_or(0.0, |clip| clip.duration));
@@ -1213,7 +1761,7 @@ impl App {
                 self.confirm_delete = false;
                 self.library_error = None;
                 self.export_notice = None;
-                self.editor_generation += 1;
+                self.editor_generation.fetch_add(1, Ordering::AcqRel);
                 self.editor = Some(editor);
                 self.release_thumbnails();
                 return Task::batch([self.start_player(path, position), self.load_filmstrip()]);
@@ -1224,9 +1772,98 @@ impl App {
                     editor.expanded_preview = !editor.expanded_preview;
                 }
             }
-            Message::FilmstripLoaded(generation, result) => {
-                if generation == self.editor_generation
+            Message::AudioAnalyzed(generation, result) => {
+                if generation == self.editor_generation.load(Ordering::Acquire)
+                    && let Some(ed) = self.editor.as_mut()
+                {
+                    ed.analyzing = false;
+                    ed.audio = Some(result);
+                }
+            }
+            Message::EditorWindow(zoom, pan) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.window(zoom, pan);
+                    return self.load_filmstrip();
+                }
+            }
+            Message::FinishChange => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.finish_change();
+                }
+            }
+            Message::EditorPanel => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.export_panel = !ed.export_panel;
+                    ed.finish_change();
+                }
+            }
+            Message::EditorUndo => {
+                if let Some(ed) = self.editor.as_mut() {
+                    let mix = ed.mix;
+                    let framing = ed.framing;
+                    if let Some(volume) = ed.undo() {
+                        self.player_volume = volume;
+                        self.export_notice = None;
+                        if let Some(player) = &self.player {
+                            player.control(player::Control::Volume(volume));
+                            if framing != ed.framing {
+                                player.control(player::Control::Portrait(
+                                    ed.framing == editor::Framing::Portrait,
+                                ));
+                            }
+                            if mix != ed.mix {
+                                player.control(player::Control::Mix(ed.mix));
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Framing(value) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.framing = value;
+                    if let Some(player) = &self.player {
+                        player.control(player::Control::Portrait(
+                            value == editor::Framing::Portrait,
+                        ));
+                    }
+                    if value == editor::Framing::Portrait {
+                        ed.mode = editor::ExportMode::Exact;
+                    }
+                }
+            }
+            Message::Mix(enabled) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.mix = enabled.then_some([100, 100]);
+                    if enabled {
+                        ed.mode = editor::ExportMode::Exact;
+                    }
+                    if let Some(player) = &self.player {
+                        player.control(player::Control::Mix(ed.mix));
+                    }
+                }
+            }
+            Message::TrackVolume(index, v) => {
+                if let Some(level) = self
+                    .editor
+                    .as_mut()
+                    .and_then(|e| e.mix.as_mut())
+                    .and_then(|m| m.get_mut(index))
+                {
+                    *level = v.min(100);
+                }
+            }
+            Message::ApplyMix => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.finish_change();
+                    if let Some(player) = &self.player {
+                        player.control(player::Control::Mix(ed.mix));
+                    }
+                }
+            }
+            Message::FilmstripLoaded(generation, id, result) => {
+                if generation == self.editor_generation.load(Ordering::Acquire)
                     && let Some(editor) = &mut self.editor
+                    && editor.strip_id.load(Ordering::Acquire) == id
                 {
                     editor.filmstrip = match result {
                         Ok(frames) => editor::filmstrip::Filmstrip::Ready(frames),
@@ -1285,7 +1922,15 @@ impl App {
             }
             Message::ExportMode(mode) => {
                 if let Some(editor) = &mut self.editor {
-                    editor.mode = mode;
+                    if mode == editor::ExportMode::Fast && editor.needs_exact(self.player_volume) {
+                        self.export_notice = Some((
+                            "Restore original framing, volume and tracks for a fast cut.".into(),
+                            true,
+                        ));
+                    } else {
+                        editor.mode = mode;
+                        self.export_notice = None;
+                    }
                 }
             }
             Message::ExportQuality(quality) => {
@@ -1521,6 +2166,9 @@ impl App {
                 Err(error) => self.library_error = Some(error),
             },
             Message::Shortcut(pressed) => {
+                if pressed.eq_ignore_ascii_case("Ctrl+z") && self.editor.is_some() {
+                    return self.update(Message::EditorUndo);
+                }
                 if pressed.eq_ignore_ascii_case("Ctrl+s") && self.editor.is_some() {
                     return self.update(Message::SaveEdits);
                 }
@@ -1599,11 +2247,17 @@ impl App {
             Message::Autostart(value) => self.draft.preferences.autostart = value,
             Message::MinimizeToTray(value) => self.draft.preferences.minimize_to_tray = value,
             Message::RestoreDefaults => {
+                self.voice.stop();
+                self.voice.status = None;
+                self.voice.failed = false;
                 self.draft = Config::defaults(&self.paths);
                 self.usage = None;
                 self.feedback = Some(("Defaults restored. Save to apply them.".into(), false));
             }
             Message::Discard => {
+                self.voice.stop();
+                self.voice.status = None;
+                self.voice.failed = false;
                 self.draft = self.applied.clone();
                 self.feedback = None;
                 if self.page == Page::Settings {
@@ -1620,10 +2274,28 @@ impl App {
                 let shortcut_changed = self.applied.preferences.save_hotkey
                     != snapshot.preferences.save_hotkey
                     || self.applied.preferences.long_hotkey != snapshot.preferences.long_hotkey;
+                let reload_art =
+                    self.applied.preferences.steam_art != snapshot.preferences.steam_art;
+                if self.applied.preferences.sensitivity != snapshot.preferences.sensitivity
+                    || self.applied.preferences.voice_enabled != snapshot.preferences.voice_enabled
+                    || self.applied.preferences.voice_profile != snapshot.preferences.voice_profile
+                    || self.applied.recording.input_device != snapshot.recording.input_device
+                {
+                    self.voice.stop();
+                    self.voice.status = None;
+                    self.voice.failed = false;
+                }
                 self.saved = Some(snapshot.clone());
                 self.applied = snapshot;
+                if self.applied.preferences.reduce_motion
+                    || !self.applied.preferences.hover_enabled
+                    || self.lean()
+                {
+                    self.presentation.clear();
+                }
                 if self.setup {
                     self.setup = false;
+                    self.presentation.entered = Some(std::time::Instant::now());
                     return Task::batch([self.start_services(), self.refresh_library()]);
                 }
                 self.feedback = Some(("Settings saved.".into(), false));
@@ -1648,7 +2320,17 @@ impl App {
                 } else {
                     Task::none()
                 };
-                return Task::batch([shortcut_task, tray_task, self.storage()]);
+                return Task::batch([
+                    shortcut_task,
+                    tray_task,
+                    self.storage(),
+                    self.resume_scans(),
+                    if reload_art {
+                        self.load_art()
+                    } else {
+                        Task::none()
+                    },
+                ]);
             }
             Message::Saved(_, Err(error)) => {
                 self.saving = false;
@@ -1666,12 +2348,16 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.editor_generation.fetch_add(1, Ordering::AcqRel);
+        self.thumb_generation.fetch_add(1, Ordering::AcqRel);
+        self.presentation.clear();
+        self.voice.stop();
         self.discord_cancel.store(true, Ordering::Release);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use iced::{
         Font, Pixels, Rectangle, Size,
@@ -1707,6 +2393,98 @@ mod tests {
         let loaded = App::initial(paths, saved, None);
         assert!(!loaded.setup && loaded.draft.preferences.autostart);
         assert_eq!(loaded.draft.recording.replay_seconds, 90);
+    }
+
+    // Deterministic game-like thumbnails for screenshots without reading user footage.
+    pub(crate) fn demo_frame(i: usize) -> iced::widget::image::Handle {
+        let mut pixels = Vec::with_capacity(256 * 144 * 4);
+        let palettes = [
+            [251, 125, 94],
+            [54, 214, 207],
+            [169, 109, 245],
+            [236, 77, 142],
+        ];
+        for y in 0..144 {
+            for x in 0..256 {
+                let v = y as f32;
+                let u = x as f32;
+                let offset = i as f32 * 34.;
+                let mut color = palettes[i].map(|c| (c as f32 * (0.26 + v / 104.)) as u8);
+                if (u - 175. + offset / 2.).powi(2) + (v - 53.).powi(2) < 515. {
+                    color = [255, 233, 193]
+                }
+                for layer in 0..3 {
+                    let n = layer as f32;
+                    let a = u + offset + n * 57.;
+                    if v > 69.
+                        + 10. * n
+                        + (a / 25.).sin() * 13.
+                        + (a / 6.).cos() * 4.
+                        + (a / 2.).sin() * 1.5
+                    {
+                        color = [57 - 19 * layer, 45 - 14 * layer, 103 - 32 * layer];
+                    }
+                }
+                if y >= 91 {
+                    let z = v - 91.;
+                    let dx = (u - 128. - (z / 15. + offset).sin() * (54. - z) * 0.46).abs();
+                    if dx < z * 1.52 {
+                        color = [29, 24, 49];
+                    }
+                    if (dx - z * 1.5).abs() < 0.6 + z * 0.035 || (dx < z * 0.04 && (y / 7) % 2 == 0)
+                    {
+                        color = palettes[i];
+                    }
+                }
+                pixels.extend_from_slice(&color);
+                pixels.push(255);
+            }
+        }
+        iced::widget::image::Handle::from_rgba(256, 144, pixels)
+    }
+
+    #[test]
+    fn game_voice_requires_saved_consent_and_active_replay() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let paths = Paths {
+            config: root.join("config.json"),
+            data: root.join("data"),
+            cache: root.join("cache"),
+            clips: root.join("clips"),
+            runtime: root.join("run"),
+        };
+        let config = Config::defaults(&paths);
+        let mut app = App::initial(paths, Some(config), None);
+        assert!(!app.voice_allowed());
+        app.draft.preferences.voice_enabled = true;
+        app.games.running.push(games::Game {
+            id: "test".into(),
+            name: "Game".into(),
+            platform: "Local".into(),
+        });
+        app.replay = ReplayState::Running(crate::recorder::ActiveInfo {
+            recording: app.draft.recording.clone(),
+            source: "DP-1".into(),
+            encoder: "H.264".into(),
+            output: root.join("clips"),
+        });
+        assert!(!app.voice_allowed());
+        app.applied.preferences.voice_enabled = true;
+        app.applied.preferences.voice_profile = vec![vec![[1; 12]; 40]; 3];
+        app.draft = app.applied.clone();
+        assert!(app.voice_allowed());
+        assert!(!app.applied.recording.microphone);
+        app.focused = true;
+        app.page = Page::Settings;
+        assert!(!app.voice_allowed());
+        app.focused = false;
+        assert!(app.voice_allowed());
+        app.draft.preferences.voice_enabled = false;
+        assert!(!app.voice_allowed());
+        app.draft.preferences.voice_enabled = true;
+        app.games.running.clear();
+        assert!(!app.voice_allowed());
     }
 
     #[test]
@@ -1750,6 +2528,63 @@ mod tests {
         assert!(app.clips[2].thumbnail.is_some());
         assert!(app.clips[1].thumbnail.is_none());
         app.release_thumbnails();
+        // Exercise selection invalidation before rendering a new page.
+        app.page = Page::Library;
+        app.rebuild_order();
+        app.visible_indices = app.clip_order.clone();
+        let _ = app.update(Message::SelectPage);
+        assert_eq!(app.marked.len(), 4);
+        let _ = app.update(Message::Mark(app.clips[0].path.clone()));
+        assert_eq!(app.marked.len(), 3);
+        let _ = app.update(Message::LibrarySearch(String::new()));
+        assert!(app.marked.is_empty());
+        app.saved = Some(app.draft.clone());
+        app.page = Page::Home;
+        app.setup = false;
+        app.window = Some(iced::window::Id::unique());
+        let _ = app.update(Message::Focused(true));
+        let _ = app.update(Message::Recorder(Event::LongState(
+            LongState::Running,
+            None,
+        )));
+        let _ = app.update(Message::Recorder(Event::Saved(Ok(app.clips[0]
+            .path
+            .clone()))));
+        assert!(app.presentation.deferred && !app.library_loading);
+        let _ = app.update(Message::Recorder(Event::LongState(LongState::Off, None)));
+        assert!(!app.presentation.deferred && app.library_loading);
+        app.library_loading = false;
+        let notice = crate::hud::Notice {
+            path: app.clips[0].path.clone(),
+            game: None,
+            display: String::new(),
+            long: false,
+        };
+        app.applied.preferences.notifications = false;
+        let _ = app.update(Message::Recorder(Event::Notice(notice.clone())));
+        assert!(app.presentation.toast.is_none());
+        app.applied.preferences.notifications = true;
+        let _ = app.update(Message::Recorder(Event::Notice(notice)));
+        assert!(app.presentation.toast.is_some());
+        let _ = app.update(Message::Focused(false));
+        assert!(app.presentation.toast.is_none());
+        let _ = app.update(Message::Recorder(Event::Saved(Ok(app.clips[0]
+            .path
+            .clone()))));
+        assert!(app.presentation.deferred && !app.library_loading);
+        let _ = app.update(Message::Focused(true));
+        assert!(!app.presentation.deferred && app.library_loading);
+        app.library_loading = false;
+        app.window = None;
+        app.replay_notice = None;
+        app.last_clip = None;
+        app.long_notice = None;
+        app.presentation.toast = None;
+        for (i, c) in app.clips.iter_mut().enumerate() {
+            c.name = ["Final lap", "Over the ridge", "Night drive", "After sunset"][i].into();
+            c.thumbnail = Some(demo_frame(i));
+        }
+        let animate = std::env::var_os("CLIPFORGE_TEST_MOTION_DIR");
         for (setup, page, w, h) in [
             (true, Page::Home, 760, 550),
             (false, Page::Home, 378, 210),
@@ -1758,14 +2593,102 @@ mod tests {
             (false, Page::Home, 760, 550),
             (false, Page::Library, 1140, 800),
             (false, Page::Library, 760, 550),
+            (false, Page::Library, 1024, 720),
             (false, Page::Settings, 760, 550),
             (false, Page::Recording, 760, 550),
             (false, Page::Profile, 760, 550),
             (false, Page::Games, 760, 550),
+            (false, Page::Library, 1100, 760),
+            (false, Page::Library, 762, 550),
+            (false, Page::Settings, 990, 720),
         ] {
+            if page == Page::Library && w == 1140 {
+                app.marked.insert(app.clips[0].path.clone());
+                app.library_loading = false;
+                app.clip_order = (0..app.clips.len()).collect();
+            } else {
+                app.marked.clear();
+            }
+            if page == Page::Games || (page == Page::Home && w == 1140) {
+                let game = games::Game {
+                    id: "steam:7".into(),
+                    name: "Midnight Circuit".into(),
+                    platform: "Steam".into(),
+                };
+                app.profile_game = Some(game.id.clone());
+                app.games.running = vec![game.clone()];
+                app.games.stats = vec![games::GameStat {
+                    game,
+                    seconds: 3602,
+                    clips: 5,
+                }]
+                .into();
+                app.games.session_seconds = 3682;
+            } else {
+                app.games = games::Snapshot::default();
+            }
+            if w == 1024 {
+                app.library_sort = "By day".into();
+            }
+            app.detection = crate::recorder::demo_devices();
+            if w == 1140 && page == Page::Home {
+                app.replay = ReplayState::Running(crate::recorder::ActiveInfo {
+                    recording: app.draft.recording.clone(),
+                    source: "DP-1".into(),
+                    encoder: "H.264 · NVENC".into(),
+                    output: root.join("clips"),
+                });
+            } else {
+                app.replay = ReplayState::Off
+            }
             app.setup = setup;
             app.page = page;
             app.presentation.compact = w == 378;
+            if w == 1100 || w == 762 {
+                let mut e = editor::Editor::new("Midnight Circuit.mp4".into(), 60.);
+                e.checkpoint(editor::Change::Single, 100);
+                e.set_start(9.);
+                e.set_end(47.);
+                e.position = 29.;
+                e.filmstrip = editor::filmstrip::Filmstrip::Ready(
+                    (0..10).map(|i| demo_frame((i / 3) % 4)).collect(),
+                );
+                e.audio = Some(Ok(editor::audio::Audio {
+                    tracks: 2,
+                    peaks: (0..4096)
+                        .map(|i| {
+                            ((i as f32 / 113.).sin().abs() * 150.) as u8 + ((i * 37) % 85) as u8
+                        })
+                        .collect(),
+                }));
+                if w == 762 {
+                    e.export_panel = true;
+                    e.mix = Some([85, 70]);
+                    e.framing = editor::Framing::Portrait;
+                }
+                let mut frame = demo_frame(0);
+                if w == 762
+                    && let iced::widget::image::Handle::Rgba { pixels, .. } = frame
+                {
+                    let cropped: Vec<u8> = pixels
+                        .as_chunks::<{ 256 * 4 }>()
+                        .0
+                        .iter()
+                        .flat_map(|line| line[87 * 4..168 * 4].iter().copied())
+                        .collect();
+                    frame = iced::widget::image::Handle::from_rgba(81, 144, cropped);
+                }
+                app.player_frame = Some(frame);
+                app.editor = Some(e);
+            } else {
+                app.editor = None;
+            }
+            if w == 990 {
+                app.voice.demo_training();
+                app.voice.levels =
+                    std::array::from_fn(|i| ((i as f32 / 3.).sin().abs() * 80.) as u8);
+                app.voice.status = Some("Take 2 of 3 · Say it again.".into());
+            }
             if w == 960 || w == 378 {
                 app.recorder_event(Event::LongState(LongState::Running, Some("DP-1".into())));
                 assert!(app.lean() && app.presentation.started.is_some());
@@ -1773,55 +2696,89 @@ mod tests {
                 app.recorder_event(Event::LongState(LongState::Off, None));
                 assert!(app.presentation.started.is_none());
             }
-            app.presentation.toast = (w == 1140 && page == Page::Library)
-                .then(|| (std::time::Instant::now(), app.clips[0].path.clone(), false));
-            app.rebuild_order();
-            let size = Size::new(w as f32, h as f32);
-            let mut view = app.view();
-            let mut tree = Tree::new(view.as_widget());
-            let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.));
-            let node = view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, size),
-            );
-            assert_eq!(node.size(), size);
-            let mut messages = vec![];
-            view.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Window(iced::window::Event::RedrawRequested(
-                    iced::time::Instant::now(),
-                )),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-                &Rectangle::with_size(size),
-            );
-            view.as_widget().draw(
-                &tree,
-                &mut renderer,
-                &crate::theme::clipforge(),
-                &renderer::Style {
-                    text_color: crate::theme::TEXT,
-                },
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &Rectangle::with_size(size),
-            );
-            let pixels = renderer.screenshot(Size::new(w, h), 1., crate::theme::BACKGROUND);
-            assert_eq!(pixels.len(), w as usize * h as usize * 4);
-            if let Some(dir) = std::env::var_os("CLIPFORGE_TEST_RENDER_DIR") {
-                std::fs::write(
-                    PathBuf::from(dir).join(if setup {
-                        format!("Setup-{w}x{h}.rgba")
-                    } else {
-                        format!("{page:?}-{w}x{h}.rgba")
-                    }),
-                    pixels,
+            app.presentation.toast = (w == 1024 && page == Page::Library).then(|| {
+                (
+                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                    app.clips[0].path.clone(),
+                    false,
                 )
-                .unwrap();
+            });
+            app.rebuild_order();
+            let motion = animate.as_ref().filter(|_| w == 1024);
+            let frames = if motion.is_some() { 120 } else { 1 };
+            for n in 0..frames {
+                if motion.is_some() {
+                    let t = std::time::Instant::now()
+                        - std::time::Duration::from_secs_f32(n as f32 / 30.);
+                    app.presentation.entered = Some(t);
+                    app.presentation.toast = (24..114).contains(&n).then(|| {
+                        (
+                            t + std::time::Duration::from_millis(800),
+                            app.clips[0].path.clone(),
+                            false,
+                        )
+                    });
+                    app.presentation.hover = (12..72).contains(&n).then(|| {
+                        (
+                            app.clips[1].path.clone(),
+                            t + std::time::Duration::from_millis(400),
+                        )
+                    });
+                }
+                let size = Size::new(w as f32, h as f32);
+                let mut view = app.view();
+                let mut tree = Tree::new(view.as_widget());
+                let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.));
+                let node = view.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                assert_eq!(node.size(), size);
+                let mut messages = vec![];
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(
+                        iced::time::Instant::now(),
+                    )),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+                view.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &crate::theme::mangoclips(),
+                    &renderer::Style {
+                        text_color: crate::theme::TEXT,
+                    },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &Rectangle::with_size(size),
+                );
+                let pixels = renderer.screenshot(Size::new(w, h), 1., crate::theme::BACKGROUND);
+                assert_eq!(pixels.len(), w as usize * h as usize * 4);
+                if let Some(dir) = motion {
+                    std::fs::write(PathBuf::from(dir).join(format!("{n:03}.rgba")), pixels)
+                        .unwrap();
+                    continue;
+                }
+                if let Some(dir) = std::env::var_os("CLIPFORGE_TEST_RENDER_DIR") {
+                    std::fs::write(
+                        PathBuf::from(dir).join(if setup {
+                            format!("Setup-{w}x{h}.rgba")
+                        } else if app.editor.is_some() {
+                            format!("Editor-{w}x{h}.rgba")
+                        } else {
+                            format!("{page:?}-{w}x{h}.rgba")
+                        }),
+                        pixels,
+                    )
+                    .unwrap();
+                }
             }
         }
     }

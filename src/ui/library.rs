@@ -37,7 +37,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ),
             choice(
                 "Sort",
-                vec!["Newest".to_owned(), "Name".to_owned(), "Largest".to_owned()],
+                vec![
+                    "Newest".to_owned(),
+                    "Name".to_owned(),
+                    "Largest".to_owned(),
+                    "By game".to_owned(),
+                    "By day".to_owned()
+                ],
                 app.library_sort.clone(),
                 Message::LibrarySort
             ),
@@ -49,6 +55,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .label("Favorites only")
                 .on_toggle(Message::FavoritesOnly),
             Space::new().width(Fill),
+            button(text("Select page").size(13))
+                .padding([7, 10])
+                .style(theme::secondary)
+                .on_press_maybe((!app.clip_order.is_empty()).then_some(Message::SelectPage)),
+            Space::new().width(6),
             muted(if app.library_loading {
                 "Loading clips…"
             } else if app.thumbnails_loading {
@@ -61,6 +72,39 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(14)
     .width(Fill);
+    if !app.marked.is_empty() {
+        content = content.push(
+            panel(
+                row![
+                    title(format!("{} selected", app.marked.len())).size(14),
+                    Space::new().width(Fill),
+                    button("Copy")
+                        .padding(7)
+                        .style(theme::primary)
+                        .on_press(Message::CopyFiles(None)),
+                    button("Favorite")
+                        .padding(7)
+                        .style(theme::secondary)
+                        .on_press(Message::MarkFavorites(true)),
+                    button("Unstar")
+                        .padding(7)
+                        .style(theme::secondary)
+                        .on_press(Message::MarkFavorites(false)),
+                    button("Clear")
+                        .padding(7)
+                        .style(theme::secondary)
+                        .on_press(Message::ClearMarks)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .style(theme::session)
+            .padding(10),
+        );
+    }
+    if let Some(notice) = &app.transfer_notice {
+        content = content.push(muted(notice).color(theme::HOVER));
+    }
     if let Some((notice, error)) = &app.export_notice {
         content = content.push(
             text(notice)
@@ -186,8 +230,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .iter()
         .skip(app.library_page * library::PAGE_SIZE)
         .take(library::PAGE_SIZE)
-        .map(|&i| &app.clips[i]);
-    content.push(cards(app, visible, false)).into()
+        .map(|&i| &app.clips[i])
+        .collect::<Vec<_>>();
+    let by_game = app.library_sort == "By game";
+    if by_game || app.library_sort == "By day" {
+        let label = |clip: &library::Clip| {
+            if by_game {
+                clip.game
+                    .as_ref()
+                    .map_or_else(|| "Unassigned".to_owned(), |g| g.name.clone())
+            } else {
+                library::date_label(clip.modified)
+                    .chars()
+                    .take(10)
+                    .collect()
+            }
+        };
+        for group in visible.chunk_by(|a, b| {
+            if by_game {
+                a.game.as_ref().map(|g| &g.id) == b.game.as_ref().map(|g| &g.id)
+            } else {
+                label(a) == label(b)
+            }
+        }) {
+            content = content
+                .push(title(label(group[0])).size(16).color(theme::HOVER))
+                .push(cards(app, group.iter().copied(), false));
+        }
+    } else {
+        content = content.push(cards(app, visible.into_iter(), false));
+    }
+    content.into()
 }
 
 fn short(value: &str, limit: usize) -> String {
@@ -215,10 +288,19 @@ pub fn cards<'a>(
     use iced::widget::{Grid, stack};
     let mut grid = Grid::new().fluid(350).spacing(14).height(iced::Shrink);
     for clip in clips {
+        let marked = !compact && app.marked.contains(&clip.path);
+        let glow = app
+            .presentation
+            .hover
+            .as_ref()
+            .filter(|(path, _)| *path == clip.path)
+            .map_or(0., |(_, at)| crate::presentation::ease(*at, 0.16));
+
         let preview: Element<'_, Message> = if let Some(handle) = app.presentation.thumbnail(clip) {
-            image(handle.clone())
+            image(handle)
                 .width(Fill)
                 .height(Fill)
+                .scale(1. + 0.045 * glow)
                 .border_radius(10)
                 .content_fit(ContentFit::Cover)
                 .into()
@@ -232,7 +314,7 @@ pub fn cards<'a>(
             .style(theme::overlay);
         let play = container(icon(
             include_bytes!("../../assets/icons/play.svg"),
-            14,
+            14 + (glow * 4.) as u32,
             Some(theme::TEXT),
         ))
         .padding(5)
@@ -241,16 +323,33 @@ pub fn cards<'a>(
             container(row![play, Space::new().width(Fill), badge].align_y(Alignment::Center))
                 .padding(8)
                 .align_bottom(Fill);
-        let cover =
-            button(
-                stack![preview, strip]
-                    .width(Fill)
-                    .height(if compact { 122 } else { 148 }),
-            )
-            .width(Fill)
-            .padding(1)
-            .style(theme::thumbnail)
-            .on_press(Message::PlayClip(clip.path.clone()));
+        let mut layers = stack![Space::new().width(Fill).height(Fill), preview, strip];
+        if glow > 0. && !app.presentation.frames.is_empty() {
+            let progress =
+                (app.presentation.frame + 1) as f32 / app.presentation.frames.len() as f32;
+            layers = layers.push(
+                container(
+                    iced::widget::progress_bar(0.0..=1., progress)
+                        .girth(3)
+                        .length(Fill),
+                )
+                .align_bottom(Fill),
+            );
+        }
+        let cover = button(
+            layers
+                .clip(true)
+                .width(Fill)
+                .height(if compact { 122 } else { 148 }),
+        )
+        .width(Fill)
+        .padding(1)
+        .style(theme::thumbnail)
+        .on_press(if !compact && !app.marked.is_empty() {
+            Message::Mark(clip.path.clone())
+        } else {
+            Message::PlayClip(clip.path.clone())
+        });
         let cover = iced::widget::mouse_area(cover)
             .on_enter(Message::Hover(clip.path.clone(), true))
             .on_exit(Message::Hover(clip.path.clone(), false));
@@ -260,7 +359,18 @@ pub fn cards<'a>(
             .map_or(clip.name.as_str(), |game| &game.name);
         let mut card = column![
             cover,
-            title(short(label, 26)).size(15),
+            row![
+                title(short(label, 26)).size(15).width(Fill),
+                if compact {
+                    Element::from(Space::new().width(0))
+                } else {
+                    iced::widget::checkbox(marked)
+                        .size(18)
+                        .on_toggle(move |_| Message::Mark(clip.path.clone()))
+                        .into()
+                }
+            ]
+            .align_y(Alignment::Center),
             muted(format!(
                 "{}   ·   {:.1} MB",
                 library::date_label(clip.modified),
@@ -288,6 +398,19 @@ pub fn cards<'a>(
                     .style(theme::secondary)
                     .on_press(Message::FavoriteClip(clip.path.clone(), !clip.favorite)),
                     Space::new().width(Fill),
+                    iced::widget::tooltip(
+                        button(icon(
+                            include_bytes!("../../assets/icons/copy.svg"),
+                            16,
+                            Some(theme::TEXT)
+                        ))
+                        .padding(7)
+                        .style(theme::secondary)
+                        .on_press(Message::CopyFiles(Some(clip.path.clone()))),
+                        text("Copy file").size(13),
+                        iced::widget::tooltip::Position::Top
+                    )
+                    .style(theme::panel),
                     button(text("Manage").size(13))
                         .padding([7, 9])
                         .style(theme::secondary)
@@ -301,7 +424,26 @@ pub fn cards<'a>(
                 .align_y(Alignment::Center),
             );
         }
-        grid = grid.push(panel(card).padding(10));
+        grid = grid.push(panel(card).padding(11).style(move |t| {
+            let mut style = if marked {
+                theme::session(t)
+            } else {
+                theme::panel(t)
+            };
+            if marked || glow > 0. {
+                let amount = if marked { 1. } else { glow };
+                style.border.color = theme::accent_mix(theme::BORDER, amount);
+                style.shadow = iced::Shadow {
+                    color: iced::Color {
+                        a: 0.14 * amount,
+                        ..theme::ACCENT
+                    },
+                    offset: iced::Vector::new(0., 3.),
+                    blur_radius: 12. * amount,
+                };
+            }
+            style
+        }));
     }
     grid.into()
 }

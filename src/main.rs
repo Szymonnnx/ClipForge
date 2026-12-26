@@ -5,6 +5,7 @@ mod discord;
 mod editor;
 mod games;
 mod hotkeys;
+mod hud;
 mod library;
 mod message;
 mod player;
@@ -12,6 +13,8 @@ mod presentation;
 mod recorder;
 mod theme;
 mod ui;
+mod updates;
+mod voice;
 
 use app::App;
 use config::Paths;
@@ -32,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return match command.as_str() {
             "--version" => {
-                println!("ClipForge {}", env!("CARGO_PKG_VERSION"));
+                println!("MangoClips {}", env!("CARGO_PKG_VERSION"));
                 Ok(())
             }
             "register" => {
@@ -88,13 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "clipforge [--setup | --version | register | doctor | home-check | library-check | games-check | start | long-toggle | save | stop | status | open | quit | --background]"
+                    "mangoclips [--setup | --version | register | doctor | home-check | library-check | games-check | start | long-toggle | save | stop | status | open | quit | --background]"
                 );
                 Ok(())
             }
             command => {
                 let action = recorder::Action::parse(command)
-                    .ok_or("Unknown command. Run clipforge --help.")?;
+                    .ok_or("Unknown command. Run mangoclips --help.")?;
                 println!("{}", recorder::cli(&paths, action)?);
                 Ok(())
             }
@@ -104,7 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && paths.runtime.join("control.sock").exists()
         && recorder::cli(&paths, recorder::Action::Status).is_ok()
     {
-        return Err("Quit ClipForge before running setup again.".into());
+        return Err("Quit MangoClips before running setup again.".into());
     }
     if !background
         && paths.runtime.join("control.sock").exists()
@@ -118,21 +121,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Ok(());
     }
-    let app_theme = theme::clipforge();
+    let app_theme = theme::mangoclips();
     iced::daemon(
         move || App::new(paths.clone(), background, setup),
         App::update,
         app_view,
     )
-    .title(|_: &App, _| "ClipForge".to_owned())
+    .title(|_: &App, _| "MangoClips".to_owned())
     .theme(move |_: &App, _| app_theme.clone())
     .subscription(|app| {
-        if app.setup {
-            return window::close_requests().map(message::Message::CloseRequested);
-        }
         Subscription::batch([
-            hotkeys::subscription(app),
+            if app.setup {
+                Subscription::none()
+            } else {
+                hotkeys::subscription(app)
+            },
             presentation::clock(app),
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Window(window::Event::Focused) => {
+                    Some(message::Message::Focused(true))
+                }
+                iced::Event::Window(window::Event::Unfocused) => {
+                    Some(message::Message::Focused(false))
+                }
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(message::Message::Dropped(path))
+                }
+                _ => None,
+            }),
             window::close_requests().map(message::Message::CloseRequested),
         ])
     })
@@ -151,7 +167,7 @@ impl iced::Executor for SmallExecutor {
     fn new() -> Result<Self, iced::futures::io::Error> {
         iced::futures::executor::ThreadPoolBuilder::new()
             .pool_size(4)
-            .name_prefix("clipforge-task-")
+            .name_prefix("mangoclips-task-")
             .create()
             .map(Self)
     }
@@ -160,5 +176,14 @@ impl iced::Executor for SmallExecutor {
     }
     fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
         iced::futures::executor::block_on(future)
+    }
+}
+
+// Only on large, infrequent teardown boundaries. Avoid changing the allocator
+// policy for other libraries, or trimming in the frame and recording loops.
+fn release_unused_pages() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }

@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod filmstrip;
 
 use serde::{Deserialize, Serialize};
@@ -58,8 +59,42 @@ impl fmt::Display for ExportQuality {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Framing {
+    #[default]
+    Original,
+    Portrait,
+}
+impl fmt::Display for Framing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Original => "Original",
+            Self::Portrait => "9:16 · Center crop",
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    TrimStart,
+    TrimEnd,
+    Name,
+    Volume,
+    Track(usize),
+    Single,
+}
+
 #[derive(Debug, Clone)]
 pub struct Editor {
+    pub export_panel: bool,
+    pub zoom: u8,
+    pub offset: f64,
+    pub strip_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub audio: Option<Result<audio::Audio, String>>,
+    pub analyzing: bool,
+    pub framing: Framing,
+    pub mix: Option<[u8; 2]>,
+    history: Vec<EditSettings>,
+    grouping: Option<(Change, std::time::Instant)>,
     pub source: PathBuf,
     pub duration: f64,
     pub position: f64,
@@ -85,6 +120,16 @@ impl Editor {
             source.file_stem().unwrap_or_default().to_string_lossy()
         );
         Self {
+            export_panel: false,
+            zoom: 1,
+            offset: 0.,
+            strip_id: Default::default(),
+            audio: None,
+            analyzing: false,
+            framing: Framing::Original,
+            mix: None,
+            history: vec![],
+            grouping: None,
             source,
             duration,
             position: 0.0,
@@ -105,13 +150,14 @@ impl Editor {
         }
         let was_full = (self.end - self.duration).abs() < 0.01;
         self.duration = duration;
+        self.offset = self.offset.min(duration - self.span());
         self.position = self.position.clamp(0.0, duration);
         let gap = duration.min(0.1);
         self.start = self.start.clamp(0.0, duration - gap);
         self.end = if was_full {
             duration
         } else {
-            self.end.clamp(self.start + gap, duration)
+            self.end.clamp((self.start + gap).min(duration), duration)
         };
     }
 
@@ -126,6 +172,54 @@ impl Editor {
         );
     }
 
+    pub fn span(&self) -> f64 {
+        self.duration / f64::from(self.zoom)
+    }
+    pub fn window(&mut self, zoom: u8, pan: i8) {
+        let center = if pan == 0 {
+            self.position
+        } else {
+            self.offset + self.span() * (0.5 + f64::from(pan) * 0.75)
+        };
+        self.zoom = zoom.clamp(1, 16);
+        self.offset = (center - self.span() / 2.).clamp(0., (self.duration - self.span()).max(0.));
+        self.strip_id
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.filmstrip = filmstrip::Filmstrip::Waiting;
+    }
+
+    pub fn checkpoint(&mut self, change: Change, volume: u8) {
+        let now = std::time::Instant::now();
+        let same = change != Change::Single
+            && self.grouping.is_some_and(|(c, at)| {
+                c == change && (change != Change::Name || at.elapsed().as_millis() < 650)
+            });
+        self.grouping = Some((change, now));
+        if !same {
+            let state = self.edit_settings(volume);
+            if self.history.last() != Some(&state) {
+                if self.history.len() >= 64 {
+                    self.history.remove(0);
+                }
+                self.history.push(state);
+            }
+        }
+    }
+    pub fn finish_change(&mut self) {
+        self.grouping = None;
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+    pub fn undo(&mut self) -> Option<u8> {
+        self.finish_change();
+        let state = self.history.pop()?;
+        Some(self.restore(&state))
+    }
+    pub fn needs_exact(&self, volume: u8) -> bool {
+        self.mix.is_some() || self.framing == Framing::Portrait || volume != 100
+    }
+
     pub fn edit_settings(&self, volume: u8) -> EditSettings {
         EditSettings {
             start: self.start,
@@ -134,11 +228,16 @@ impl Editor {
             quality: self.quality,
             volume,
             name: self.name.clone(),
+            mix: self.mix,
+            framing: self.framing,
         }
     }
 
     pub fn restore(&mut self, settings: &EditSettings) -> u8 {
+        self.end = self.duration;
         self.set_start(settings.start);
+        self.mix = settings.mix.map(|levels| levels.map(|v| v.min(100)));
+        self.framing = settings.framing;
         self.set_end(settings.end);
         self.mode = settings.mode;
         self.quality = settings.quality;
@@ -156,12 +255,18 @@ impl Editor {
             quality: self.quality,
             volume,
             name: self.name.clone(),
+            mix: self.mix,
+            framing: self.framing,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditSettings {
+    #[serde(default)]
+    mix: Option<[u8; 2]>,
+    #[serde(default)]
+    framing: Framing,
     start: f64,
     end: f64,
     mode: ExportMode,
@@ -172,6 +277,8 @@ pub struct EditSettings {
 
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
+    pub mix: Option<[u8; 2]>,
+    pub framing: Framing,
     pub source: PathBuf,
     pub start: f64,
     pub end: f64,
@@ -203,10 +310,12 @@ impl ExportRequest {
         {
             return Err("Choose a valid export filename.".into());
         }
-        if self.mode == ExportMode::Fast && self.volume != 100 {
-            return Err("Choose Exact export to change audio volume.".into());
+        if self.mode == ExportMode::Fast
+            && (self.volume != 100 || self.mix.is_some() || self.framing != Framing::Original)
+        {
+            return Err("Choose Exact for audio changes or vertical video.".into());
         }
-        if self.volume > 100 {
+        if self.volume > 100 || self.mix.is_some_and(|a| a.iter().any(|&v| v > 100)) {
             return Err("Volume must be between 0 and 100%.".into());
         }
         if !self.source.is_absolute() || !self.source.is_file() {
@@ -228,9 +337,31 @@ impl ExportRequest {
             format!("{:.6}", self.end - self.start).into(),
             "-map".into(),
             "0:v:0".into(),
-            "-map".into(),
-            "0:a?".into(),
         ]);
+        if let Some([a, b]) = self.mix {
+            let graph = format!(
+                "[0:a:0]volume={:.4}[game];[0:a:1]volume={:.4}[mic];[game][mic]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.97:level=0:latency=1[mix]",
+                f64::from(a) * f64::from(self.volume) / 10000.,
+                f64::from(b) * f64::from(self.volume) / 10000.
+            );
+            args.extend([
+                "-filter_complex".into(),
+                graph.into(),
+                "-map".into(),
+                "[mix]".into(),
+            ]);
+        } else {
+            args.extend(["-map", "0:a?"].map(OsString::from));
+        }
+        if self.framing == Framing::Portrait {
+            args.extend(
+                [
+                    "-vf",
+                    "crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale=1080:1920,setsar=1",
+                ]
+                .map(OsString::from),
+            );
+        }
         match self.mode {
             ExportMode::Fast => {
                 args.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(OsString::from))
@@ -253,7 +384,7 @@ impl ExportRequest {
                     ]
                     .map(OsString::from),
                 );
-                if self.volume != 100 {
+                if self.volume != 100 && self.mix.is_none() {
                     args.extend([
                         OsString::from("-af"),
                         format!("volume={:.2}", f64::from(self.volume) / 100.0).into(),
@@ -452,6 +583,103 @@ mod tests {
             .expect("max volume")
     }
 
+    #[test]
+    fn multitrack_portrait_and_waveform_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("two tracks.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=10",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=240",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "2:a",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac"
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let a = audio::analyze(&source, temp.path(), 1., || true).unwrap();
+        assert_eq!(a.tracks, 2);
+        assert!(a.peaks.iter().any(|&v| v > 0));
+        assert_eq!(
+            audio::analyze(&source, temp.path(), 1., || false)
+                .unwrap()
+                .peaks,
+            a.peaks
+        );
+        let mut ed = Editor::new(source, 1.);
+        ed.framing = Framing::Portrait;
+        ed.mix = Some([100, 0]);
+        let out = export(ed.request(100)).unwrap();
+        let info = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height",
+                "-of",
+                "json",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+        assert_eq!(info["streams"].as_array().unwrap().len(), 2);
+        assert_eq!(info["streams"][0]["width"], 1080);
+        assert_eq!(info["streams"][0]["height"], 1920);
+        ed.mix = Some([0, 100]);
+        ed.framing = Framing::Original;
+        let muted = export(ed.request(100)).unwrap();
+        assert!(peak_volume(&muted) < peak_volume(&out) - 40.);
+        ed.mode = ExportMode::Fast;
+        assert!(ed.request(100).validate().is_err());
+    }
+    #[test]
+    fn undo_groups_drag_and_restores_settings() {
+        let mut ed = Editor::new("test".into(), 60.);
+        ed.checkpoint(Change::TrimStart, 90);
+        ed.set_start(10.);
+        ed.checkpoint(Change::TrimStart, 90);
+        ed.set_start(20.);
+        ed.finish_change();
+        ed.checkpoint(Change::Single, 90);
+        ed.framing = Framing::Portrait;
+        ed.mix = Some([90, 30]);
+        let mut restored = Editor::new("test".into(), 60.);
+        restored.restore(&ed.edit_settings(90));
+        assert_eq!(restored.mix, ed.mix);
+        assert_eq!(restored.framing, Framing::Portrait);
+        assert_eq!(ed.undo(), Some(90));
+        assert_eq!(ed.framing, Framing::Original);
+        assert_eq!(ed.start, 20.);
+        ed.undo();
+        assert_eq!(ed.start, 0.);
+        assert!(!ed.can_undo());
+    }
     #[test]
     fn constrained_trim_and_volume() {
         let mut editor = Editor::new(PathBuf::from("/tmp/sample.mp4"), 10.0);

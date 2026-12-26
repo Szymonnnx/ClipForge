@@ -11,22 +11,22 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-pub const BACKGROUND: Color = rgb(16, 17, 22);
-pub const SIDEBAR: Color = rgb(22, 23, 30);
-pub const CARD: Color = rgb(29, 31, 40);
-pub const BORDER: Color = rgb(42, 45, 56);
-pub const ACCENT: Color = rgb(139, 92, 246);
-pub const HOVER: Color = rgb(167, 139, 250);
-pub const TEXT: Color = rgb(244, 244, 245);
-pub const MUTED: Color = rgb(146, 149, 165);
-pub const SUCCESS: Color = rgb(110, 231, 183);
+pub const BACKGROUND: Color = rgb(19, 19, 20);
+pub const SIDEBAR: Color = rgb(25, 25, 26);
+pub const CARD: Color = rgb(33, 33, 35);
+pub const BORDER: Color = rgb(54, 53, 55);
+pub const ACCENT: Color = rgb(244, 166, 76);
+pub const HOVER: Color = rgb(255, 195, 110);
+pub const TEXT: Color = rgb(249, 246, 239);
+pub const MUTED: Color = rgb(170, 168, 166);
+pub const SUCCESS: Color = rgb(143, 212, 162);
 pub const WARNING: Color = rgb(251, 191, 119);
 pub const DANGER: Color = rgb(251, 113, 133);
-const SELECTED: Color = rgb(54, 41, 88);
+const SELECTED: Color = rgb(62, 46, 31);
 
-pub fn clipforge() -> Theme {
+pub fn mangoclips() -> Theme {
     Theme::custom(
-        "ClipForge",
+        "MangoClips",
         Palette {
             background: BACKGROUND,
             text: TEXT,
@@ -64,14 +64,14 @@ pub fn sidebar(_: &Theme) -> container::Style {
 pub fn hero(_: &Theme) -> container::Style {
     container::Style {
         background: Some(SELECTED.into()),
-        border: border(rgb(76, 57, 118), 12.0, 1.0),
+        border: border(rgb(99, 70, 42), 12.0, 1.0),
         ..container::Style::default()
     }
 }
 
 pub fn primary(_: &Theme, status: button::Status) -> button::Style {
     let (background, text_color) = match status {
-        button::Status::Active | button::Status::Pressed => (ACCENT, Color::WHITE),
+        button::Status::Active | button::Status::Pressed => (ACCENT, BACKGROUND),
         button::Status::Hovered => (HOVER, BACKGROUND),
         button::Status::Disabled => (BORDER, MUTED),
     };
@@ -148,8 +148,8 @@ pub fn select(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
 
 pub fn session(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(rgb(38, 31, 59).into()),
-        border: border(rgb(75, 56, 114), 16.0, 1.0),
+        background: Some(rgb(43, 36, 31).into()),
+        border: border(rgb(82, 63, 45), 16.0, 1.0),
         ..Default::default()
     }
 }
@@ -157,7 +157,7 @@ pub fn session(_: &Theme) -> container::Style {
 pub fn keycap(_: &Theme) -> container::Style {
     container::Style {
         background: Some(SIDEBAR.into()),
-        border: border(rgb(66, 68, 84), 6.0, 1.0),
+        border: border(rgb(76, 72, 68), 6.0, 1.0),
         ..Default::default()
     }
 }
@@ -207,4 +207,13 @@ pub fn thumbnail(_: &Theme, status: button::Status) -> button::Style {
         text_color: TEXT,
         ..Default::default()
     }
+}
+
+pub fn accent_mix(base: Color, amount: f32) -> Color {
+    let blend = |start: f32, end: f32| start + (end - start) * amount;
+    Color::from_rgb(
+        blend(base.r, HOVER.r),
+        blend(base.g, HOVER.g),
+        blend(base.b, HOVER.b),
+    )
 }

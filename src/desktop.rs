@@ -30,7 +30,14 @@ fn executable() -> std::io::Result<std::path::PathBuf> {
     {
         return Ok(path);
     }
-    std::env::current_exe()
+    // After an atomic self-update Linux appends " (deleted)" to /proc/self/exe.
+    // Keep the original launcher path for shortcuts until the next process start.
+    static ORIGINAL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = ORIGINAL.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::current_exe()?;
+    Ok(ORIGINAL.get_or_init(|| path).clone())
 }
 
 pub fn shortcut_command() -> std::io::Result<String> {
@@ -69,15 +76,15 @@ pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
         .ok_or("Missing XDG config folder")?;
     let exec = desktop_command()?;
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=ClipForge\nComment=Save gaming moments\nExec={exec} open\nIcon=clipforge\nTerminal=false\nCategories=AudioVideo;Recorder;\nStartupNotify=true\n"
+        "[Desktop Entry]\nType=Application\nName=MangoClips\nComment=Save gaming moments\nExec={exec} open\nIcon=mangoclips\nTerminal=false\nCategories=AudioVideo;Recorder;\nStartupNotify=true\n"
     );
     write_if_changed(
         &data.join("applications/io.clipforge.ClipForge.desktop"),
         entry.as_bytes(),
     )?;
     write_if_changed(
-        &data.join("icons/hicolor/256x256/apps/clipforge.png"),
-        include_bytes!("../assets/clipforge-icon.png"),
+        &data.join("icons/hicolor/256x256/apps/mangoclips.png"),
+        include_bytes!("../assets/mangoclips-icon.png"),
     )?;
     let autostart = config.join("autostart/io.clipforge.ClipForge.desktop");
     if preferences.autostart {
@@ -87,7 +94,7 @@ pub fn install(paths: &Paths, preferences: &Preferences) -> Result<(), String> {
             "open"
         };
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=ClipForge\nExec={exec} {mode}\nIcon=clipforge\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=MangoClips\nExec={exec} {mode}\nIcon=mangoclips\nTerminal=false\n"
         );
         write_if_changed(&autostart, entry.as_bytes())?;
     } else if autostart.exists() {
@@ -156,7 +163,7 @@ impl Tray {
                 }
             }
             let _ = sender.unbounded_send(TrayEvent::Unavailable(
-                "System tray is unavailable. Use clipforge open.".into(),
+                "System tray is unavailable. Use mangoclips open.".into(),
             ));
         });
         Ok((Self { child }, receiver))

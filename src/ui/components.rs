@@ -16,6 +16,7 @@ pub const RECORDING: &[u8] = include_bytes!("../../assets/icons/recording.svg");
 pub const GAMES: &[u8] = include_bytes!("../../assets/icons/games.svg");
 pub const SETTINGS: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 pub const REPLAY: &[u8] = include_bytes!("../../assets/icons/replay.svg");
+pub const MIC: &[u8] = include_bytes!("../../assets/icons/mic.svg");
 pub const LOGO: &[u8] = include_bytes!("../../assets/icons/logo.svg");
 
 pub fn icon(bytes: &'static [u8], size: u32, color: Option<Color>) -> svg::Svg<'static> {
@@ -195,6 +196,18 @@ pub fn replay_card(app: &App) -> Container<'_, Message> {
                 .on_press(Message::RetryReplay),
         );
     }
+    if app.voice.ready && app.voice.mode() == Some(crate::voice::Mode::Game) {
+        content = content.push(
+            row![
+                icon(MIC, 16, Some(theme::SUCCESS)),
+                text("“Mango, clip that”").size(14).color(theme::SUCCESS)
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        );
+    } else if app.voice.failed {
+        content = content.push(muted("Voice unavailable · Check Settings"));
+    }
     if playing && app.long_recording == LongState::Running {
         content = content.push(muted("Clips also include the active microphone."));
     }
@@ -315,7 +328,10 @@ pub fn save_bar(app: &App) -> Element<'_, Message> {
                 button("Save changes")
                     .padding([9, 14])
                     .style(theme::primary)
-                    .on_press_maybe((app.dirty() && !app.saving).then_some(Message::Save)),
+                    .on_press_maybe(
+                        (app.dirty() && !app.saving && !app.voice.manual())
+                            .then_some(Message::Save)
+                    ),
             ]
             .align_y(Alignment::Center)
             .spacing(8),

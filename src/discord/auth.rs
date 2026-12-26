@@ -104,9 +104,9 @@ fn callback(stream: &mut TcpStream, state: &str) -> Result<Option<String>, Strin
             .ok_or_else(|| "Discord did not return an authorization code.".into())
     };
     let body = if matches!(result, Ok(Some(_))) {
-        "Authorization received. You can close this tab and return to ClipForge."
+        "Authorization received. You can close this tab and return to MangoClips."
     } else {
-        "Authorization was not completed. Return to ClipForge."
+        "Authorization was not completed. Return to MangoClips."
     };
     let status = if correct { "200 OK" } else { "400 Bad Request" };
     let _ = write!(

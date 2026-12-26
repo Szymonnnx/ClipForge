@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=ClipForge
+Name=MangoClips
 Comment=Save gaming moments
-Exec=clipforge open
-Icon=clipforge
+Exec=mangoclips open
+Icon=mangoclips
 Terminal=false
 Categories=AudioVideo;Recorder;
 StartupNotify=true

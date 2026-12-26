@@ -140,6 +140,32 @@ fn steam_catalog(home: &Path) -> HashMap<String, Game> {
     games
 }
 
+// Deserialize only the two fields needed for process recognition. The rest
+// of Heroic's store cache can contain megabytes of descriptions and artwork.
+fn heroic_entries(bytes: &[u8], games: &mut HashMap<String, String>) {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        app_name: Option<String>,
+        title: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Library {
+        #[serde(alias = "games")]
+        library: Vec<Item>,
+    }
+    let items = match bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'[') => serde_json::from_slice::<Vec<Item>>(bytes),
+        _ => serde_json::from_slice::<Library>(bytes).map(|v| v.library),
+    };
+    if let Ok(entries) = items {
+        for item in entries {
+            if let (Some(id), Some(name)) = (item.app_name, item.title) {
+                games.insert(id, name);
+            }
+        }
+    }
+}
+
 fn heroic_catalog(home: &Path) -> HashMap<String, String> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -158,23 +184,7 @@ fn heroic_catalog(home: &Path) -> HashMap<String, String> {
             let Ok(bytes) = fs::read(root.join("store_cache").join(file)) else {
                 continue;
             };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let entries = value
-                .as_array()
-                .or_else(|| value.get("library").and_then(|v| v.as_array()))
-                .or_else(|| value.get("games").and_then(|v| v.as_array()));
-            if let Some(entries) = entries {
-                for item in entries {
-                    if let (Some(id), Some(name)) = (
-                        item.get("app_name").and_then(|v| v.as_str()),
-                        item.get("title").and_then(|v| v.as_str()),
-                    ) {
-                        games.insert(id.to_owned(), name.to_owned());
-                    }
-                }
-            }
+            heroic_entries(&bytes, &mut games);
         }
     }
     games
@@ -298,6 +308,7 @@ impl Catalog {
     fn identify(&self, environment: &[u8], executable: Option<&Path>) -> Option<Game> {
         let mut steam = None;
         let mut proton = false;
+        let mut compat_id = None;
         let mut heroic = None;
         let mut heroic_name = None;
         let mut lutris = false;
@@ -322,7 +333,18 @@ impl Catalog {
                         steam = Some(value);
                     }
                 }
-                b"STEAM_COMPAT_DATA_PATH" | b"WINEPREFIX" => proton = true,
+                b"STEAM_COMPAT_DATA_PATH" => {
+                    proton = true;
+                    let path = Path::new(value);
+                    if path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|p| p == "compatdata")
+                    {
+                        compat_id = path.file_name().and_then(|id| id.to_str());
+                    }
+                }
+                b"WINEPREFIX" => proton = true,
                 b"HEROIC_APP_NAME" | b"HEROIC_GAME_APP_NAME" => heroic = Some(value),
                 b"HEROIC_GAME_NAME" => heroic_name = Some(value),
                 b"LUTRIS_GAME_UUID" => lutris = true,
@@ -345,7 +367,7 @@ impl Catalog {
         }
         // Only installed Steam manifests identify games. Runtime/launcher IDs and inherited
         // generic Steam variables must not cause unrelated processes to be counted.
-        if let Some(id) = steam
+        if let Some(id) = steam.or(compat_id)
             && let Some(found) = self.steam.get(id)
         {
             let mut found = found.clone();
@@ -400,11 +422,12 @@ impl Catalog {
             let Some(start) = fields.nth(18).and_then(|v| v.parse::<u64>().ok()) else {
                 continue;
             };
-            let detected = if let Some((old_name, old_start, game)) = previous.remove(&pid)
+            let (cached_name, detected) = if let Some((old_name, old_start, game)) =
+                previous.remove(&pid)
                 && old_name == name
                 && old_start == start
             {
-                game
+                (old_name, game)
             } else {
                 let mut bytes = Vec::new();
                 if let Ok(file) = fs::File::open(root.join("environ")) {
@@ -415,7 +438,7 @@ impl Catalog {
                 } else {
                     fs::read_link(root.join("exe")).ok()
                 };
-                self.identify(&bytes, exe.as_deref())
+                (name.to_owned(), self.identify(&bytes, exe.as_deref()))
             };
             if let Some(game) = &detected {
                 let current = games.entry(game.id.clone()).or_insert_with(|| game.clone());
@@ -423,8 +446,7 @@ impl Catalog {
                     *current = game.clone();
                 }
             }
-            self.processes
-                .insert(pid, (name.to_owned(), start, detected));
+            self.processes.insert(pid, (cached_name, start, detected));
         }
         games.into_values().collect()
     }
@@ -445,7 +467,16 @@ mod tests {
             .env("SteamAppId", "987654321")
             .spawn()
             .expect("spawn test process");
-        let result = catalog.scan();
+        // The child's environ can still be unavailable immediately after spawn.
+        let mut result = catalog.scan();
+        for _ in 0..25 {
+            if result.iter().any(|g| g.id == "steam:987654321") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            catalog.processes.remove(&process.id());
+            result = catalog.scan();
+        }
         let second = catalog.scan();
         let _ = process.kill();
         let _ = process.wait();
@@ -457,6 +488,19 @@ mod tests {
                 .iter()
                 .any(|game| game.id == "steam:987654321")
         );
+    }
+
+    #[test]
+    fn heroic_library_formats() {
+        for data in [
+            r#" {"library":[{"title":"Orbit","app_name":"7","images":[{},{}]}]}"#,
+            r#"{"games":[{"app_name":"7","title":"Orbit"}]}"#,
+            r#"[{},{"title":"Orbit","app_name":"7"}]"#,
+        ] {
+            let mut games = HashMap::new();
+            heroic_entries(data.as_bytes(), &mut games);
+            assert_eq!(games.get("7").map(String::as_str), Some("Orbit"));
+        }
     }
 
     #[test]
@@ -476,6 +520,21 @@ mod tests {
                 .unwrap()
                 .platform,
             "Steam · Proton"
+        );
+        assert_eq!(
+            catalog
+                .identify(
+                    b"STEAM_COMPAT_DATA_PATH=/mnt/games/steamapps/compatdata/123\0",
+                    None
+                )
+                .unwrap()
+                .id,
+            "steam:123"
+        );
+        assert!(
+            catalog
+                .identify(b"STEAM_COMPAT_DATA_PATH=/tmp/123\0", None)
+                .is_none()
         );
         assert!(catalog.identify(b"SteamAppId=999\0", None).is_none());
         assert_eq!(

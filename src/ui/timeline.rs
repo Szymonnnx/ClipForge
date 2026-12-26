@@ -14,7 +14,7 @@ use iced::advanced::{
 };
 use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, window};
 
-const HEIGHT: f32 = 100.0;
+const HEIGHT: f32 = 123.0;
 const HANDLE: f32 = 27.0;
 const RAIL_HEIGHT: f32 = 30.0;
 const GAP: f32 = 5.0;
@@ -51,7 +51,14 @@ impl<'a> Timeline<'a> {
     }
 
     fn x(&self, track: Rectangle, time: f64) -> f32 {
-        track.x + track.width * (time / self.editor.duration.max(0.001)).clamp(0.0, 1.0) as f32
+        track.x
+            + track.width
+                * ((time - self.editor.offset) / self.editor.span().max(0.001)).clamp(0.0, 1.0)
+                    as f32
+    }
+
+    fn visible(&self, t: f64) -> bool {
+        t >= self.editor.offset - 0.00001 && t <= self.editor.offset + self.editor.span() + 0.00001
     }
 
     fn target(&self, track: Rectangle, point: Point) -> Target {
@@ -61,12 +68,16 @@ impl<'a> Timeline<'a> {
         }
         let start = self.x(track, self.editor.start);
         let end = self.x(track, self.editor.end);
-        if point.x >= start - HANDLE - 4.0
+        if self.visible(self.editor.start)
+            && point.x >= start - HANDLE - 4.0
             && point.x <= start + 5.0
             && point.x <= (start + end) / 2.0
         {
             Target::Start
-        } else if point.x >= end - 5.0 && point.x <= end + HANDLE + 4.0 {
+        } else if self.visible(self.editor.end)
+            && point.x >= end - 5.0
+            && point.x <= end + HANDLE + 4.0
+        {
             Target::End
         } else {
             Target::Playhead
@@ -74,8 +85,8 @@ impl<'a> Timeline<'a> {
     }
 
     fn message(&self, track: Rectangle, x: f32, target: Target) -> Message {
-        let seconds =
-            f64::from(((x - track.x) / track.width).clamp(0.0, 1.0)) * self.editor.duration;
+        let seconds = self.editor.offset
+            + f64::from(((x - track.x) / track.width).clamp(0.0, 1.0)) * self.editor.span();
         match target {
             Target::Start => Message::EditorStart(seconds),
             Target::End => Message::EditorEnd(seconds),
@@ -162,6 +173,13 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
         let track = Self::track(bounds);
         let y = track.y;
         let h = track.height - RAIL_HEIGHT - GAP;
+        let waveform = self
+            .editor
+            .audio
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|a| !a.peaks.is_empty());
+        let film_h = if waveform.is_some() { h - 30. } else { h };
         let tile = track.width / filmstrip::COUNT as f32;
         rect(renderer, track.x, y, track.width, h, theme::CARD);
         for index in 0..filmstrip::COUNT {
@@ -170,18 +188,18 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
                 x,
                 y,
                 width: tile,
-                height: h,
+                height: film_h,
             };
             if let Filmstrip::Ready(frames) = &self.editor.filmstrip
                 && let Some(frame) = frames.get(index)
             {
                 // Cover each cell without distorting its aspect ratio.
-                let scale = (tile / filmstrip::WIDTH as f32).max(h / filmstrip::HEIGHT as f32);
+                let scale = (tile / filmstrip::WIDTH as f32).max(film_h / filmstrip::HEIGHT as f32);
                 let w = filmstrip::WIDTH as f32 * scale;
                 let height = filmstrip::HEIGHT as f32 * scale;
                 let image_bounds = Rectangle {
                     x: x + (tile - w) / 2.0,
-                    y: y + (h - height) / 2.0,
+                    y: y + (film_h - height) / 2.0,
                     width: w,
                     height,
                 };
@@ -198,6 +216,37 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
         }
         let start = self.x(track, self.editor.start);
         let end = self.x(track, self.editor.end);
+        if let Some(audio) = waveform {
+            let peaks = &audio.peaks;
+            let bars = (track.width / 3.).floor().max(1.) as usize;
+            let map = |i: usize| {
+                (((self.editor.offset + self.editor.span() * i as f64 / bars as f64)
+                    / self.editor.duration.max(0.001))
+                    * peaks.len() as f64) as usize
+            };
+            rect(
+                renderer,
+                track.x,
+                y + film_h,
+                track.width,
+                30.,
+                theme::BACKGROUND,
+            );
+            for i in 0..bars {
+                let first = map(i).min(peaks.len() - 1);
+                let last = map(i + 1).clamp(first + 1, peaks.len());
+                let amp = peaks[first..last].iter().copied().max().unwrap_or(0);
+                let height = 1. + 23. * (f32::from(amp) / 255.).sqrt();
+                rect(
+                    renderer,
+                    track.x + i as f32 * track.width / bars as f32,
+                    y + film_h + 14. - height / 2.,
+                    2.,
+                    height,
+                    theme::SUCCESS,
+                );
+            }
+        }
         let dim = Color::from_rgba(0.02, 0.02, 0.04, 0.74);
         rect(renderer, track.x, y, start - track.x, h, dim);
         rect(renderer, end, y, track.x + track.width - end, h, dim);
@@ -235,6 +284,13 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
         let drag = tree.state.downcast_ref::<Drag>();
         let hovered = cursor.position_over(bounds).map(|p| self.target(track, p));
         for (target, x) in [(Target::Start, start), (Target::End, end)] {
+            if !self.visible(if target == Target::Start {
+                self.editor.start
+            } else {
+                self.editor.end
+            }) {
+                continue;
+            }
             let active =
                 drag.active.is_some_and(|(active, _)| active == target) || hovered == Some(target);
             let left = if target == Target::Start {
@@ -285,6 +341,9 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
                     Color::from_rgba(1., 1., 1., 0.6),
                 );
             }
+        }
+        if !self.visible(self.editor.position) {
+            return;
         }
         let playhead = self.x(track, self.editor.position);
         rect(
@@ -349,6 +408,7 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
                         Target::Playhead => 0.0,
                     };
                     drag.active = Some((target, offset));
+                    shell.publish(Message::FinishChange);
                     if target == Target::Playhead {
                         shell.publish(self.message(track, point.x, target));
                     }
@@ -374,6 +434,8 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
                 if let Some((target, _)) = drag.active.take() {
                     if target == Target::Playhead {
                         shell.publish(Message::EditorSeek);
+                    } else {
+                        shell.publish(Message::FinishChange);
                     }
                     shell.capture_event();
                     shell.request_redraw();
@@ -416,6 +478,31 @@ impl Widget<Message, Theme, Renderer> for Timeline<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn zoom_preserves_absolute_time_and_stays_inside_clip() {
+        let mut ed = Editor::new("clip".into(), 60.);
+        ed.position = 30.;
+        ed.window(4, 0);
+        assert_eq!(ed.offset, 22.5);
+        let track = Timeline::track(Rectangle {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: HEIGHT,
+        });
+        let timeline = Timeline { editor: &ed };
+        assert!(matches!(
+            timeline.message(track, track.x, Target::Playhead),
+            Message::EditorScrub(22.5)
+        ));
+        assert_eq!(timeline.x(track, 30.), 320.);
+        for _ in 0..10 {
+            ed.window(4, 1);
+        }
+        assert_eq!(ed.offset + ed.span(), 60.);
+        ed.window(1, 0);
+        assert_eq!(ed.offset, 0.);
+    }
     #[test]
     fn handles_and_playhead_map_to_clip_time() {
         let mut editor = Editor::new("clip.mp4".into(), 60.0);

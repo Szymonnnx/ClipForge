@@ -12,6 +12,23 @@ use std::{
 const W: u32 = 960;
 const H: u32 = 540;
 
+// Iced may keep a handle across several redraws. Recycle the allocation
+// only after the last reference disappears, without waiting for the UI.
+struct FrameBuffer {
+    pixels: Vec<u8>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
+}
+impl AsRef<[u8]> for FrameBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        let _ = self.recycle.try_send(std::mem::take(&mut self.pixels));
+    }
+}
+
 #[repr(C)]
 struct Param {
     kind: c_int,
@@ -75,6 +92,8 @@ mpv_api! {
 #[derive(Debug, Clone, Copy)]
 pub enum Control {
     TogglePause,
+    Portrait(bool),
+    Mix(Option<[u8; 2]>),
     Seek(f64),
     SeekAbsolute(f64),
     Volume(u8),
@@ -107,12 +126,14 @@ impl Player {
         let callback_wake = wake.clone();
         let (mut output, stream) = events::channel(2);
         let worker = thread::Builder::new()
-            .name("clipforge-playback".into())
+            .name("mangoclips-playback".into())
             .spawn(move || {
                 if let Err(error) = play(path, start, volume, rx, ready, callback_wake, &mut output)
                 {
                     let _ = output.try_send(Event::Error(error));
                 }
+                // The decoder has released its reference frames and worker arenas.
+                crate::release_unused_pages();
             })
             .map_err(|e| e.to_string())?;
         Ok((
@@ -199,11 +220,22 @@ fn play(
         (c"terminal", c"no"),
         (c"osc", c"no"),
         (c"hwdec", c"no"),
+        // Local clips need neither a network read-ahead queue nor a decoder
+        // per logical CPU. Keep seek support and the native output resolution.
+        (c"vd-lavc-threads", c"2"),
+        (c"demuxer-readahead-secs", c"0.35"),
+        (c"demuxer-max-bytes", c"8MiB"),
+        (c"demuxer-max-back-bytes", c"1MiB"),
+        (c"cache", c"no"),
         (c"keep-open", c"no"),
     ] {
         if unsafe { (api.mpv_set_option_string)(core, name.as_ptr(), value.as_ptr()) } < 0 {
             return Err("Cannot configure video player.".into());
         }
+    }
+    #[cfg(test)]
+    unsafe {
+        (api.mpv_set_option_string)(core, c"ao".as_ptr(), c"null".as_ptr());
     }
     let start = CString::new(start.max(0.0).to_string()).map_err(|e| e.to_string())?;
     let volume = CString::new(volume.to_string()).map_err(|e| e.to_string())?;
@@ -248,9 +280,11 @@ fn play(
         (api.mpv_render_context_set_update_callback)(context.render, Some(notify), wake_ptr);
     }
     let _ = wake.try_send(());
-    let mut buffer = vec![0_u32; (W * H) as usize];
+
+    let (recycle, available) = mpsc::sync_channel(2);
     let mut last_frame = std::time::Instant::now() - Duration::from_secs(1);
     let mut force_frame = true;
+    let mut portrait = false;
     while ready.recv().is_ok() {
         loop {
             match rx.try_recv() {
@@ -268,6 +302,23 @@ fn play(
                     let value =
                         CString::new(seconds.max(0.0).to_string()).map_err(|e| e.to_string())?;
                     command(&api, core, &[c"seek", &value, c"absolute+exact"])?;
+                }
+                Ok(Control::Portrait(enabled)) => {
+                    portrait = enabled;
+                    force_frame = true;
+                    command(
+                        &api,
+                        core,
+                        &[c"set", c"panscan", if enabled { c"1" } else { c"0" }],
+                    )?;
+                }
+                Ok(Control::Mix(levels)) => {
+                    let graph=levels.map(|[a,b]| format!("[aid1]volume={:.2}[game];[aid2]volume={:.2}[mic];[game][mic]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.97:level=0:latency=1[ao]",f64::from(a)/100.,f64::from(b)/100.)).unwrap_or_default();
+                    let value = CString::new(graph).map_err(|e| e.to_string())?;
+                    command(&api, core, &[c"set", c"lavfi-complex", &value])?;
+                    if levels.is_none() {
+                        command(&api, core, &[c"set", c"aid", c"auto"])?;
+                    }
                 }
                 Ok(Control::Volume(volume)) => {
                     let value = CString::new(volume.to_string()).map_err(|e| e.to_string())?;
@@ -331,8 +382,20 @@ fn play(
             }
             force_frame = false;
             last_frame = std::time::Instant::now();
-            let mut size = [W as c_int, H as c_int];
-            let mut stride = (W * 4) as usize;
+            // Pass the same aligned allocation to libmpv and Iced. The range
+            // excludes alignment slack; each row stride is a multiple of 64.
+            let (width, height) = if portrait { (288, 512) } else { (W, H) };
+            let length = (width * height * 4) as usize;
+            let mut bytes = available
+                .try_recv()
+                .unwrap_or_else(|_| vec![0u8; length + 63]);
+            if bytes.len() < length + 63 {
+                bytes.resize(length + 63, 0);
+            }
+            let offset = bytes.as_ptr().align_offset(64);
+            let buffer = &mut bytes[offset..offset + length];
+            let mut size = [width as c_int, height as c_int];
+            let mut stride = (width * 4) as usize;
             let mut wait = 0 as c_int;
             let mut params = [
                 Param {
@@ -363,15 +426,15 @@ fn play(
             if unsafe { (api.mpv_render_context_render)(context.render, params.as_mut_ptr()) } < 0 {
                 return Err("Cannot render video frame.".into());
             }
-            let bytes: Vec<u8> = buffer
-                .iter()
-                .flat_map(|pixel| {
-                    let mut bytes = pixel.to_ne_bytes();
-                    bytes[3] = 255;
-                    bytes
-                })
-                .collect();
-            let _ = output.try_send(Event::Frame(image::Handle::from_rgba(W, H, bytes)));
+            for pixel in buffer.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            let bytes = bytes::Bytes::from_owner(FrameBuffer {
+                pixels: bytes,
+                recycle: recycle.clone(),
+            })
+            .slice(offset..offset + length);
+            let _ = output.try_send(Event::Frame(image::Handle::from_rgba(width, height, bytes)));
         }
     }
     Ok(())
@@ -394,6 +457,20 @@ mod tests {
                 "lavfi",
                 "-i",
                 "testsrc=size=320x180:rate=60",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
                 "-t",
                 "3",
                 "-c:v",
@@ -415,6 +492,33 @@ mod tests {
             Event::Error("Player closed".into())
         });
         assert!(matches!(event, Event::Frame(_)), "{event:?}");
+        player.control(Control::Mix(Some([100, 50])));
+        player.control(Control::Portrait(true));
+        let vertical = block_on(async {
+            while let Some(event) = events.next().await {
+                if let Event::Frame(image::Handle::Rgba {
+                    width: 288,
+                    height: 512,
+                    pixels,
+                    ..
+                }) = event
+                    && pixels[..288 * 60 * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[0] > 80 || p[1] > 80 || p[2] > 80)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(
+            vertical,
+            "Portrait must fill the preview without letterboxing."
+        );
+        player.control(Control::Mix(None));
+        player.control(Control::Portrait(false));
         player.control(Control::SeekAbsolute(1.5));
         let reached = block_on(async {
             while let Some(event) = events.next().await {
@@ -428,4 +532,44 @@ mod tests {
         });
         assert!(reached, "player did not report the new timeline position");
     }
+}
+
+#[test]
+#[ignore = "manual benchmark, set CLIPFORGE_BENCH_VIDEO to a local test fixture"]
+fn playback_resources() {
+    use iced::futures::{StreamExt, executor::block_on};
+    fn memory(key: &str) -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with(key))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let file = std::env::var_os("CLIPFORGE_BENCH_VIDEO").unwrap();
+    let (player, mut events) = Player::open(file.into(), 0., 0).unwrap();
+    let mut frames = 0;
+    let mut current = None;
+    while let Some(event) = block_on(events.next()) {
+        match event {
+            Event::Frame(frame) => {
+                frames += 1;
+                current = Some(frame);
+            }
+            Event::End => break,
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    drop((current, events, player));
+    assert!(frames > 0);
+    println!(
+        "frames={frames} peak_kib={} after_kib={}",
+        memory("VmHWM:"),
+        memory("VmRSS:")
+    );
 }

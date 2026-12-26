@@ -21,7 +21,8 @@ pub enum Filmstrip {
     Failed(String),
 }
 
-pub fn load(path: &Path, cache: &Path, duration: f64) -> Result<Vec<Handle>, String> {
+#[cfg(test)]
+fn load(path: &Path, cache: &Path, duration: f64) -> Result<Vec<Handle>, String> {
     load_while(path, cache, duration, || true)
 }
 
@@ -31,8 +32,20 @@ pub fn load_while(
     duration: f64,
     current: impl Fn() -> bool,
 ) -> Result<Vec<Handle>, String> {
+    load_range(path, cache, 0., duration, current)
+}
+pub fn load_range(
+    path: &Path,
+    cache: &Path,
+    offset: f64,
+    duration: f64,
+    current: impl Fn() -> bool,
+) -> Result<Vec<Handle>, String> {
     if !duration.is_finite() || duration <= 0.0 {
         return Err("Video duration is unknown.".into());
+    }
+    if !current() {
+        return Ok(vec![]);
     }
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     let mut hash = DefaultHasher::new();
@@ -46,6 +59,11 @@ pub fn load_while(
         HEIGHT,
     )
         .hash(&mut hash);
+    // Keep using the original cache for the full strip. Avoid filling disk
+    // with an unbounded number of playhead-specific zoom windows.
+    if offset != 0. {
+        offset.to_bits().hash(&mut hash);
+    }
     let cache = cache.join("filmstrips");
     let target = cache.join(format!("{:016x}.rgba", hash.finish()));
     let cached = fs::read(&target)
@@ -59,7 +77,7 @@ pub fn load_while(
             if !current() {
                 return Ok(vec![]);
             }
-            let time = duration * (index as f64 + 0.5) / COUNT as f64;
+            let time = offset + duration * (index as f64 + 0.5) / COUNT as f64;
             let output = Command::new("ffmpeg")
                 .args(["-nostdin", "-v", "error", "-threads", "1", "-ss", &format!("{time:.6}"), "-i"])
                 .arg(path)
@@ -80,7 +98,8 @@ pub fn load_while(
             }
             bytes.extend(output.stdout);
         }
-        if fs::create_dir_all(&cache).is_ok()
+        if offset == 0.
+            && fs::create_dir_all(&cache).is_ok()
             && let Ok(mut temp) = tempfile::NamedTempFile::new_in(&cache)
             && temp.write_all(&bytes).is_ok()
         {
@@ -88,11 +107,15 @@ pub fn load_while(
         }
         bytes
     };
-    Ok(bytes
-        .as_chunks::<FRAME_BYTES>()
-        .0
-        .iter()
-        .map(|frame| Handle::from_rgba(WIDTH, HEIGHT, frame.to_vec()))
+    let bytes = bytes::Bytes::from(bytes);
+    Ok((0..COUNT)
+        .map(|i| {
+            Handle::from_rgba(
+                WIDTH,
+                HEIGHT,
+                bytes.slice(i * FRAME_BYTES..(i + 1) * FRAME_BYTES),
+            )
+        })
         .collect())
 }
 
@@ -122,6 +145,14 @@ mod tests {
             .status()
             .expect("FFmpeg");
         assert!(status.success());
+        let visits = std::cell::Cell::new(0);
+        let cancelled = load_while(&clip, temp.path(), 2.0, || {
+            visits.set(visits.get() + 1);
+            visits.get() < 3
+        })
+        .unwrap();
+        assert!(cancelled.is_empty());
+        assert!(!temp.path().join("filmstrips").exists());
         assert_eq!(load(&clip, temp.path(), 2.0).expect("frames").len(), COUNT);
         let directory = temp.path().join("filmstrips");
         let cache = fs::read_dir(&directory)

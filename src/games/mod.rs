@@ -134,7 +134,7 @@ impl Monitor {
         let shared = Shared::default();
         let copy = shared.clone();
         let thread = thread::Builder::new()
-            .name("clipforge-games".into())
+            .name("mangoclips-games".into())
             .spawn(move || run(paths, copy, rx, sender))
             .map_err(|e| e.to_string())?;
         Ok((

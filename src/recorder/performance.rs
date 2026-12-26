@@ -144,8 +144,47 @@ impl Performance {
             "clipforge_peak_sampled_rss_mib":self.peak_app_kib as f64/1024.0,
             "recorder_average_cpu_percent_one_core":self.recorder_ticks as f64/hz/seconds.max(0.001)*100.0,
         });
-        if let Ok(json) = serde_json::to_string_pretty(&result) {
-            let _ = fs::write(cache.join("performance.json"), json);
+        if fs::create_dir_all(cache).is_ok()
+            && let Ok(temp) = tempfile::NamedTempFile::new_in(cache)
+            && serde_json::to_writer_pretty(temp.as_file(), &result).is_ok()
+        {
+            let _ = temp.persist(cache.join("performance.json"));
         }
     }
+}
+
+pub fn last_report(cache: &Path) -> Option<String> {
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(cache.join("performance.json")).ok()?).ok()?;
+    let sample = |key: &str, unit: &str| {
+        report[key]
+            .as_f64()
+            .map_or_else(|| "—".into(), |v| format!("{v:.1}{unit}"))
+    };
+    let line = |name: &str| {
+        format!(
+            "{} CPU   ·   {} RAM   ·   {} VRAM",
+            sample(&format!("{name}_average_cpu_percent_one_core"), "%"),
+            sample(&format!("{name}_peak_sampled_rss_mib"), " MiB"),
+            sample(&format!("{name}_framebuffer_mb_snapshot"), " MiB")
+        )
+    };
+    Some(format!(
+        "MangoClips     {}\nRecorder      {}",
+        line("clipforge"),
+        line("recorder")
+    ))
+}
+
+#[test]
+fn report_preserves_unknown_measurements() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(last_report(dir.path()).is_none());
+    fs::write(dir.path().join("performance.json"),r#"{"recorder_framebuffer_mb_snapshot":120,"clipforge_framebuffer_mb_snapshot":null,"clipforge_average_cpu_percent_one_core":0.41}"#).unwrap();
+    let report = last_report(dir.path()).unwrap();
+    assert!(
+        report.contains("0.4% CPU")
+            && report.contains("— VRAM")
+            && report.contains("120.0 MiB VRAM")
+    );
 }
